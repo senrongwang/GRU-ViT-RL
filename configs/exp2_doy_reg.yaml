@@ -17,8 +17,8 @@ data:
   start_date: "2017-01-01"
   time_encoding_mode: "doy_sincos"
   clip_ndvi: true
-  train_ratio: 0.8
-  val_ratio: 0.1
+  train_ratio: 0.7
+  val_ratio: 0.15
   target_scaler_type: "minmax"
 
 model:

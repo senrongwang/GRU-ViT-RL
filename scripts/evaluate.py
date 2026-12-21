@@ -20,7 +20,7 @@ from gru_vit_sm.visualization import plot_daily_r2_histogram
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="评估土壤湿度模拟模型（支持 ViT-GRU 与 5×5 CNN）")
+    parser = argparse.ArgumentParser(description="评估土壤湿度模拟模型（支持 ViT-GRU、5×5 CNN、独立 GRU 与独立 ViT）")
     parser.add_argument(
         "--config",
         type=str,

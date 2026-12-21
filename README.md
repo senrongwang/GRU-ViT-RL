@@ -6,14 +6,23 @@
 
 1. **纯协变量输入（默认 `doy_sincos` 11 通道，不包含目标 SM）**：
    `[PET, NDVI, Landcover, DEM, Slope, Aspect, Precip, Longitude, Latitude, DOY_Sin, DOY_Cos]`
-   （若设 `time_encoding_mode: "linear"`，则使用早期基线的 10 通道单调 `TimeEncoding`）
-2. **第一级（数据加载阶段 · 滑窗裁剪子窗口）**：
-   - 先将原始栅格 `(ORIG_IMG_H, ORIG_IMG_W)` = `(130, 170)` 填充至满足滑窗完全覆盖的 `(PADDED_H, PADDED_W)`（默认 `crop_size=32, stride=16` 时为 `(144, 176)`；若 `stride=32` 无重叠时为 `(160, 192)`）；
-   - 再按 `crop_size × crop_size` (`32 × 32`)、步长 `stride` 在空间上滑动，按 `seq_len` 在时间上滑动，裁出输入块 `(seq_len, C, 32, 32)` 与同位置单日目标块 `(1, 32, 32)`。
-3. **第二级（ViT 内部 Patch 编码 + GRU 时序建模）**：
-   - ViT 在 `32 × 32` 子窗口内部按 `4 × 4` patch 切分（共 `8 × 8 = 64` 个 patch），以 CLS token 聚合空间特征；
-   - GRU 对 `seq_len` 个时间步进行时序建模，取末步隐状态经 MLP 解码输出 `(1, 32, 32)`；
-   - 全图推理（评估、GeoTIFF 导出）自动对所有滑窗子块预测结果按位置进行**重叠平均拼接**并裁切回 `(130, 170)`。
+   （若设 `time_encoding_mode: "linear"`，则使用早期基线的 10 通道单调 `TimeEncoding`；`SMAP_SM_1723_9km.tif` 仅作为目标标签，框架内含防泄漏硬校验。）
+2. **统一时间划分（无泄漏）**：
+   所有配置与默认 `DataConfig` 统一采用 **`Train 0.7 / Val 0.15 / Test 0.15`**（`2556` 天对应 **Train 1789 / Val 383 / Test 384 天**），缺失值均值与归一化器仅在训练集上拟合。
+3. **主模型两级空间架构（ViT-GRU）**：
+   - **第一级（滑窗裁剪子窗口）**：将原始栅格 `(130, 170)` 填充至 `(PADDED_H, PADDED_W)`（默认 `crop_size=32, stride=16` 时为 `(144, 176)`；若 `stride=32` 无重叠时为 `(160, 192)`），按 `32 × 32` 滑窗与 `seq_len` 裁出 `(seq_len, C, 32, 32)` 输入与同位置单日目标 `(1, 32, 32)`；
+   - **第二级（ViT Patch 编码 + GRU 时序建模）**：ViT 在子窗口内按 `4 × 4` patch 切分（`8 × 8 = 64` patches），以 CLS token 聚合空间特征，经 GRU 时序建模与 MLP 解码输出 `(1, 32, 32)`；全图推理自动**重叠平均拼接**并裁切回 `(130, 170)`。
+
+### 模型与配置一览
+
+| 模型 | 配置文件 | 空间模式与尺寸 | 时间映射（`sl` / `horizon`） | 核心结构超参 | 参数量 | 输出目录 |
+| :--- | :--- | :--- | :--- | :--- | ---: | :--- |
+| **ViT-GRU**（默认 / Exp2） | `configs/default.yaml`、`configs/exp2_doy_reg.yaml` | 滑窗 `32×32` (`stride=16`)，填充 `(144, 176)` | `[t-4..t] → t`（`5` / `0`） | `patch=4, dim=384, depth=12, heads=6, mlp=512, gru=256×2, dropout=0.2` | `13,470,176` | `outputs/`、`outputs/exp2_doy_reg/` |
+| **CNN-5×5** | `configs/cnn_5x5.yaml` | 全幅 `(130, 170)` | `t → t`（`1` / `0`） | 严格 `5×5` 感受野，通道 `[64, 128, 256, 512]`，`replicate` 填充 | `246,337` | `outputs/cnn_5x5/` |
+| **GRU**（独立像元级） | `configs/gru.yaml` | 全幅 `(130, 170)`（逐像元独立建模） | `[t-9..t] → t`（`10` / `0`） | `hidden=64, layers=2, dropout=0.2, lr=1e-3, bs=2 (44,200 像元序列/批), AMP=off` | `39,809` | `outputs/gru/` |
+| **ViT**（独立空间） | `configs/vit.yaml` | 全幅按 `patch=16` 填充至 `(144, 176)` | `t → t`（`1` / `0`） | `patch=16 (9×11=99 patches), dim=32, heads=4, depth=2, mlp=2048, dropout=0.1` + 4 级 `PixelShuffle(2)` | `385,505` | `outputs/vit/` |
+
+> 注：以上模型均严格不含目标 SM 输入，统一使用 `0.7 / 0.15 / 0.15` 时间划分。独立 GRU 与 ViT 抽离自 `Untitled0.ipynb`，如欲复现原 Notebook 的次日预测任务，将对应 YAML 中 `model.prediction_horizon` 设为 `1` 即可。
 
 ## 项目结构
 
@@ -23,8 +32,8 @@ SM/
 │   ├── default.yaml                 # ViT-GRU 默认配置（两级滑窗 + 周期性 DOY 编码）
 │   ├── exp2_doy_reg.yaml            # ViT-GRU Exp2 实验配置
 │   ├── cnn_5x5.yaml                 # 严格 5×5 感受野 CNN 基准模型配置（sl=1，不含 SM）
-│   ├── gru.yaml                     # 独立像元级 GRU 基准模型配置（sl=10，不含 SM）
-│   └── vit.yaml                     # 独立 ViT 空间基准模型配置（sl=1，patch=16，不含 SM）
+│   ├── gru.yaml                     # 独立像元级 GRU 基准模型配置（sl=10, horizon=0，不含 SM）
+│   └── vit.yaml                     # 独立 ViT 空间基准模型配置（sl=1, horizon=0, t→t, patch=16，不含 SM）
 ├── data/                            # 遥感栅格数据目录（保持原始数据不变）
 ├── scripts/                         # 可直接运行的命令行入口
 │   ├── train.py                     # 模型训练、预处理器保存与训练曲线绘制
@@ -35,7 +44,7 @@ SM/
 │   ├── data/
 │   │   ├── raster_io.py             # GeoTIFF 读写、经纬度网格、padding/unpadding、滑窗坐标与重叠拼接
 │   │   ├── preprocessing.py         # 纯协变量特征组装（不含 SM）、缺失值处理、时间划分与 Scaler 持久化
-│   │   └── dataset.py               # 滑窗 Dataset/GPU-Loader 与 CNN 全幅时空 Dataset/Loader
+│   │   └── dataset.py               # 滑窗 Dataset/GPU-Loader 与全幅时空 Dataset/Loader
 │   ├── models/
 │   │   ├── factory.py               # 多模型统一工厂 build_model 与权重加载
 │   │   ├── vit_gru.py               # 32×32 子窗口 + 4×4 Patch 的 ViT_GRU_Regressor（Many-to-One）
@@ -45,16 +54,16 @@ SM/
 │   ├── training/
 │   │   └── trainer.py               # 掩码 MSE 训练循环、torchmetrics 验证与早停
 │   ├── evaluation/
-│   │   └── evaluator.py             # 整体指标评估与全图滑窗拼接逐日空间 R² 评估
+│   │   └── evaluator.py             # 整体指标评估与全图逐日空间 R² 评估（滑窗拼接 / 全幅直接推理）
 │   ├── inference/
-│   │   └── predictor.py             # 全图滑窗推理拼接、整段与指定日期 GeoTIFF 导出
+│   │   └── predictor.py             # 滑窗拼接 / 全幅直接推理、整段与指定日期 GeoTIFF 导出
 │   ├── visualization/
 │   │   └── plots.py                 # 训练曲线、逐日 R² 直方图与空间分布对比图
 │   └── utils/
 │       ├── seed.py                  # 随机种子固定与设备选择
 │       └── checkpoint.py            # 最佳权重定位与 JSON 读写
 ├── tests/
-│   └── test_core_modules.py         # 配置、填充、滑窗裁剪/拼接、Dataset 与模型单元测试
+│   └── test_core_modules.py         # 配置、填充、滑窗裁剪/拼接、Dataset 与四类模型单元测试
 ├── pyproject.toml
 └── requirements.txt
 ```
@@ -83,26 +92,30 @@ python scripts/train.py --config configs/cnn_5x5.yaml
 # 训练独立像元级 GRU 基准模型（sequence_length=10，hidden_dim=64，纯协变量不含 SM，输出至 outputs/gru/）
 python scripts/train.py --config configs/gru.yaml
 
-# 训练独立 ViT 空间基准模型（sequence_length=1，patch_size=16，embed_dim=32，纯协变量不含 SM，输出至 outputs/vit/）
+# 训练独立 ViT 空间基准模型（t→t，patch_size=16，embed_dim=32，纯协变量不含 SM，输出至 outputs/vit/）
 python scripts/train.py --config configs/vit.yaml
 ```
 
-训练完成后会自动产出：
-- `outputs/checkpoints/best_model.pth`：验证集最优权重
-- `outputs/checkpoints/preprocessor.pkl`：训练集拟合的缺失值均值与输入/目标归一化器
-- `outputs/checkpoints/resolved_config.json`：本次实验完整配置快照
-- `outputs/evaluation/training_history.json` 与 `outputs/figures/training_history.png`
+训练完成后会自动产出至对应配置 `output.*` 目录（默认 `outputs/`，各基准模型分别独立存放在 `outputs/cnn_5x5/`、`outputs/gru/`、`outputs/vit/`）：
+- `checkpoints/best_model.pth`：验证集最优权重
+- `checkpoints/preprocessor.pkl`：训练集拟合的缺失值均值与输入/目标归一化器
+- `checkpoints/resolved_config.json`：本次实验完整配置快照
+- `evaluation/training_history.json` 与 `figures/training_history.png`
 
 ### 2. 模型评估（整体指标 + 逐日空间 R²）
 
 ```bash
 python scripts/evaluate.py --config configs/default.yaml --splits val test --daily-r2
+python scripts/evaluate.py --config configs/gru.yaml --splits val test --daily-r2
+python scripts/evaluate.py --config configs/vit.yaml --splits val test --daily-r2
 ```
 
 ### 3. 预测与 GeoTIFF 导出
 
 ```bash
 python scripts/predict.py --config configs/default.yaml --splits train val test --sample-val-day 50
+python scripts/predict.py --config configs/gru.yaml --splits val test
+python scripts/predict.py --config configs/vit.yaml --splits val test
 python scripts/predict.py --dates 2023-05-15 2023-07-15 2023-09-15 2023-11-15
 ```
 

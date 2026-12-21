@@ -9,6 +9,8 @@ import torch.nn as nn
 
 from ..config import ProjectConfig
 from .cnn import CNN_SM_Regressor
+from .gru import GRU_SM_Regressor
+from .vit import ViT_SM_Regressor
 
 
 def count_trainable_parameters(model: nn.Module) -> int:
@@ -65,6 +67,60 @@ def build_model(cfg: ProjectConfig, device: torch.device) -> nn.Module:
         )
         print(
             f"\n模型已构建: CNN_SM_Regressor | 感受野: {rf_h}×{rf_w} | 通道: {list(mcfg.cnn_channels)} | "
+            f"序列长度: {mcfg.sequence_length} | 输入通道: {cfg.num_channels}（不含 SM）| "
+            f"空间模式: {spatial_desc} | 可训练参数量: {count_trainable_parameters(model):,}"
+        )
+        return model
+
+    if arch == "gru":
+        model = GRU_SM_Regressor(
+            num_channels=cfg.num_channels,
+            sequence_length=mcfg.sequence_length,
+            hidden_dim=mcfg.gru_hidden_dim,
+            num_layers=mcfg.gru_num_layers,
+            output_channels=mcfg.output_channels,
+            dropout_rate=mcfg.dropout_rate,
+        ).to(device)
+        spatial_desc = (
+            f"滑窗 {mcfg.crop_size}×{mcfg.crop_size} (stride={mcfg.stride})"
+            if cfg.use_sliding_window
+            else f"全幅 {cfg.data.orig_img_h}×{cfg.data.orig_img_w}"
+        )
+        print(
+            f"\n模型已构建: GRU_SM_Regressor | hidden_dim: {mcfg.gru_hidden_dim} | "
+            f"num_layers: {mcfg.gru_num_layers} | 序列长度: {mcfg.sequence_length} | "
+            f"输入通道: {cfg.num_channels}（不含 SM）| 空间模式: {spatial_desc} | "
+            f"可训练参数量: {count_trainable_parameters(model):,}"
+        )
+        return model
+
+    if arch == "vit":
+        img_h, img_w = (
+            (mcfg.crop_size, mcfg.crop_size)
+            if cfg.use_sliding_window
+            else (cfg.padded_h, cfg.padded_w)
+        )
+        model = ViT_SM_Regressor(
+            img_size=(img_h, img_w),
+            patch_size=mcfg.patch_size,
+            num_channels=cfg.num_channels,
+            sequence_length=mcfg.sequence_length,
+            embed_dim=mcfg.vit_dim,
+            num_heads=mcfg.vit_heads,
+            num_layers=mcfg.vit_depth,
+            mlp_dim=mcfg.vit_mlp_dim,
+            output_channels=mcfg.output_channels,
+            dropout_rate=mcfg.dropout_rate,
+        ).to(device)
+        spatial_desc = (
+            f"滑窗 {mcfg.crop_size}×{mcfg.crop_size} (stride={mcfg.stride})"
+            if cfg.use_sliding_window
+            else f"全幅填充 {img_h}×{img_w}"
+        )
+        print(
+            f"\n模型已构建: ViT_SM_Regressor | Patch: {mcfg.patch_size}×{mcfg.patch_size} "
+            f"({model.num_patches} patches) | embed_dim: {mcfg.vit_dim} | heads: {mcfg.vit_heads} | "
+            f"layers: {mcfg.vit_depth} | mlp_dim: {mcfg.vit_mlp_dim} | "
             f"序列长度: {mcfg.sequence_length} | 输入通道: {cfg.num_channels}（不含 SM）| "
             f"空间模式: {spatial_desc} | 可训练参数量: {count_trainable_parameters(model):,}"
         )

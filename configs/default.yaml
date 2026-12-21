@@ -22,8 +22,8 @@ data:
   # 周期性年日编码 sin/cos(2π·DOY/365.25)，消除跨年份外推时的单调分布偏移；可选 "doy_sincos" | "linear"
   time_encoding_mode: "doy_sincos"
   clip_ndvi: true
-  train_ratio: 0.8
-  val_ratio: 0.1
+  train_ratio: 0.7
+  val_ratio: 0.15
   target_scaler_type: "minmax"  # 可选: "minmax" | "standard"
 
 model:

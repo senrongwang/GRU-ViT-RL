@@ -27,7 +27,7 @@ from gru_vit_sm.visualization import (
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="运行土壤湿度预测并导出 GeoTIFF 与对比图（支持 ViT-GRU 与 5×5 CNN）")
+    parser = argparse.ArgumentParser(description="运行土壤湿度预测并导出 GeoTIFF 与对比图（支持 ViT-GRU、5×5 CNN、独立 GRU 与独立 ViT）")
     parser.add_argument(
         "--config",
         type=str,

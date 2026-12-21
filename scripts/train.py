@@ -1,4 +1,4 @@
-"""训练入口脚本：加载数据、拟合预处理器、两级滑窗训练 ViT-GRU 模型并保存权重与训练曲线。"""
+"""训练入口脚本：加载数据、拟合预处理器、训练模型（ViT-GRU / CNN / GRU / ViT）并保存权重与训练曲线。"""
 
 from __future__ import annotations
 
@@ -20,14 +20,14 @@ from gru_vit_sm.visualization import plot_training_history
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="训练土壤湿度时空模拟模型（支持 ViT-GRU 与 5×5 CNN）")
+    parser = argparse.ArgumentParser(description="训练土壤湿度时空模拟模型（支持 ViT-GRU、5×5 CNN、独立 GRU 与独立 ViT）")
     parser.add_argument(
         "--config",
         type=str,
         default=str(PROJECT_ROOT / "configs" / "default.yaml"),
         help="YAML/JSON 配置文件路径",
     )
-    parser.add_argument("--arch", type=str, default=None, choices=["vit_gru", "cnn"], help="覆盖模型架构")
+    parser.add_argument("--arch", type=str, default=None, choices=["vit_gru", "cnn", "gru", "vit"], help="覆盖模型架构")
     parser.add_argument("--epochs", type=int, default=None, help="覆盖最大训练轮数")
     parser.add_argument("--batch-size", type=int, default=None, help="覆盖 Batch Size")
     parser.add_argument("--lr", type=float, default=None, help="覆盖学习率")
@@ -82,6 +82,17 @@ def main() -> None:
         print(
             f"CNN 感受野: {rf}×{rf} | 通道配置: {cfg.model.cnn_channels} | "
             f"边界填充: {cfg.model.cnn_padding_mode}"
+        )
+    elif cfg.model.arch.lower() == "gru":
+        print(
+            f"独立 GRU: hidden_dim={cfg.model.gru_hidden_dim} | "
+            f"num_layers={cfg.model.gru_num_layers} | dropout={cfg.model.dropout_rate}"
+        )
+    elif cfg.model.arch.lower() == "vit":
+        print(
+            f"独立 ViT: patch_size={cfg.model.patch_size} | embed_dim={cfg.model.vit_dim} | "
+            f"heads={cfg.model.vit_heads} | layers={cfg.model.vit_depth} | "
+            f"mlp_dim={cfg.model.vit_mlp_dim} | dropout={cfg.model.dropout_rate}"
         )
     print(
         f"输入通道 ({cfg.num_channels} 通道，不含 SM): {cfg.feature_names} | "

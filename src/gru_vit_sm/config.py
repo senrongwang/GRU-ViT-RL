@@ -54,8 +54,8 @@ class DataConfig:
     start_date: str = "2017-01-01"
     time_encoding_mode: str = "doy_sincos"  # "doy_sincos" | "linear"
     clip_ndvi: bool = True
-    train_ratio: float = 0.8
-    val_ratio: float = 0.1
+    train_ratio: float = 0.7
+    val_ratio: float = 0.15
     target_scaler_type: str = "minmax"
 
     def resolve_path(self, filename: str, base_dir: Optional[Path] = None) -> Path:
@@ -68,7 +68,7 @@ class DataConfig:
         return data_root / file_path
 
 
-SUPPORTED_MODEL_ARCHS = {"vit_gru", "cnn"}
+SUPPORTED_MODEL_ARCHS = {"vit_gru", "cnn", "gru", "vit"}
 SUPPORTED_SPATIAL_MODES = {"auto", "sliding_window", "full_frame"}
 SUPPORTED_CNN_PADDING_MODES = {"zeros", "replicate", "reflect"}
 FORBIDDEN_SM_FEATURE_NAMES = {"sm", "sm_input", "prev_sm", "soil_moisture", "smap_sm"}
@@ -76,7 +76,7 @@ FORBIDDEN_SM_FEATURE_NAMES = {"sm", "sm_input", "prev_sm", "soil_moisture", "sma
 
 @dataclass
 class ModelConfig:
-    arch: str = "vit_gru"  # 可选: "vit_gru" | "cnn"
+    arch: str = "vit_gru"  # 可选: "vit_gru" | "cnn" | "gru" | "vit"
     spatial_mode: str = "auto"  # 可选: "auto" | "sliding_window" | "full_frame"
     crop_size: int = 32
     stride: int = 16
@@ -168,17 +168,25 @@ class ProjectConfig:
         if arch == "cnn":
             rf = self.model.cnn_receptive_field
             return f"CNN-{rf}x{rf}"
+        if arch == "gru":
+            return "GRU"
+        if arch == "vit":
+            return "ViT"
         return self.model.arch
 
     @property
     def padded_h(self) -> int:
         if not self.use_sliding_window:
+            if self.model.arch.lower() == "vit":
+                return math.ceil(self.data.orig_img_h / self.model.patch_size) * self.model.patch_size
             return self.data.orig_img_h
         return compute_padded_size(self.data.orig_img_h, self.model.crop_size, self.model.stride)
 
     @property
     def padded_w(self) -> int:
         if not self.use_sliding_window:
+            if self.model.arch.lower() == "vit":
+                return math.ceil(self.data.orig_img_w / self.model.patch_size) * self.model.patch_size
             return self.data.orig_img_w
         return compute_padded_size(self.data.orig_img_w, self.model.crop_size, self.model.stride)
 
@@ -257,6 +265,34 @@ class ProjectConfig:
                 raise ValueError(
                     f"不支持的 cnn_padding_mode: {self.model.cnn_padding_mode}，"
                     f"可选 {sorted(SUPPORTED_CNN_PADDING_MODES)}。"
+                )
+        elif arch == "gru":
+            if self.model.gru_hidden_dim <= 0 or self.model.gru_num_layers <= 0:
+                raise ValueError(
+                    f"gru_hidden_dim ({self.model.gru_hidden_dim}) 和 "
+                    f"gru_num_layers ({self.model.gru_num_layers}) 必须为正整数。"
+                )
+        elif arch == "vit":
+            p = self.model.patch_size
+            if p <= 0 or (p & (p - 1)) != 0:
+                raise ValueError(
+                    f"独立 ViT 的 patch_size 必须为正的 2 的幂（如 4、8、16、32），收到: {p}"
+                )
+            if self.model.vit_dim <= 0 or self.model.vit_heads <= 0:
+                raise ValueError(
+                    f"vit_dim ({self.model.vit_dim}) 和 vit_heads ({self.model.vit_heads}) 必须为正整数。"
+                )
+            if self.model.vit_dim % self.model.vit_heads != 0:
+                raise ValueError(
+                    f"vit_dim ({self.model.vit_dim}) 必须能被 vit_heads ({self.model.vit_heads}) 整除。"
+                )
+            if self.model.vit_depth <= 0 or self.model.vit_mlp_dim <= 0:
+                raise ValueError(
+                    f"vit_depth ({self.model.vit_depth}) 和 vit_mlp_dim ({self.model.vit_mlp_dim}) 必须为正整数。"
+                )
+            if self.use_sliding_window and self.model.crop_size % p != 0:
+                raise ValueError(
+                    f"crop_size ({self.model.crop_size}) 必须能被 ViT patch_size ({p}) 整除。"
                 )
         if self.model.sequence_length <= 0:
             raise ValueError("sequence_length 必须为正整数。")

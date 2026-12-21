@@ -1,4 +1,4 @@
-"""核心模块单元测试（配置、填充、周期性 DOY 编码、滑窗/全幅加载、预处理、ViT-GRU 与严格 5×5 感受野 CNN）。"""
+"""核心模块单元测试（配置、填充、周期性 DOY 编码、滑窗/全幅加载、预处理、ViT-GRU、CNN-5x5、独立 GRU 与独立 ViT）。"""
 
 from __future__ import annotations
 
@@ -127,6 +127,65 @@ class TestConfigAndUtils(unittest.TestCase):
         cfg3.model.arch = "unknown_arch"
         with self.assertRaises(ValueError):
             cfg3.validate()
+
+    @unittest.skipUnless(HAS_YAML, "PyYAML 未安装")
+    def test_load_gru_and_vit_yaml(self) -> None:
+        gru_cfg = load_config(PROJECT_ROOT / "configs" / "gru.yaml")
+        self.assertEqual(gru_cfg.model.arch, "gru")
+        self.assertEqual(gru_cfg.model.spatial_mode, "full_frame")
+        self.assertFalse(gru_cfg.use_sliding_window)
+        self.assertEqual(gru_cfg.model.sequence_length, 10)
+        self.assertEqual(gru_cfg.model.gru_hidden_dim, 64)
+        self.assertEqual(gru_cfg.model.gru_num_layers, 2)
+        self.assertAlmostEqual(gru_cfg.model.dropout_rate, 0.2)
+        self.assertEqual(gru_cfg.padded_h, 130)
+        self.assertEqual(gru_cfg.padded_w, 170)
+        self.assertEqual(gru_cfg.num_channels, 11)
+        self.assertEqual(gru_cfg.model_display_name, "GRU")
+        self.assertFalse(gru_cfg.train.use_amp)
+
+        vit_cfg = load_config(PROJECT_ROOT / "configs" / "vit.yaml")
+        self.assertEqual(vit_cfg.model.arch, "vit")
+        self.assertEqual(vit_cfg.model.spatial_mode, "full_frame")
+        self.assertFalse(vit_cfg.use_sliding_window)
+        self.assertEqual(vit_cfg.model.sequence_length, 1)
+        self.assertEqual(vit_cfg.model.patch_size, 16)
+        self.assertEqual(vit_cfg.model.vit_dim, 32)
+        self.assertEqual(vit_cfg.model.vit_depth, 2)
+        self.assertEqual(vit_cfg.model.vit_heads, 4)
+        self.assertEqual(vit_cfg.model.vit_mlp_dim, 2048)
+        self.assertAlmostEqual(vit_cfg.model.dropout_rate, 0.1)
+        self.assertEqual(vit_cfg.padded_h, 144)
+        self.assertEqual(vit_cfg.padded_w, 176)
+        self.assertEqual(vit_cfg.num_channels, 11)
+        self.assertEqual(vit_cfg.model_display_name, "ViT")
+
+        for cfg in (gru_cfg, vit_cfg):
+            for forbidden in ("SM", "SM_Input", "Prev_SM", "Soil_Moisture"):
+                self.assertNotIn(forbidden, cfg.feature_names)
+
+    def test_gru_and_vit_config_validation_errors(self) -> None:
+        cfg_gru = ProjectConfig()
+        cfg_gru.model.arch = "gru"
+        cfg_gru.model.gru_hidden_dim = 0
+        with self.assertRaises(ValueError):
+            cfg_gru.validate()
+
+        cfg_vit_patch = ProjectConfig()
+        cfg_vit_patch.model.arch = "vit"
+        cfg_vit_patch.model.spatial_mode = "full_frame"
+        cfg_vit_patch.model.patch_size = 12  # 非 2 的幂
+        with self.assertRaises(ValueError):
+            cfg_vit_patch.validate()
+
+        cfg_vit_heads = ProjectConfig()
+        cfg_vit_heads.model.arch = "vit"
+        cfg_vit_heads.model.spatial_mode = "full_frame"
+        cfg_vit_heads.model.patch_size = 16
+        cfg_vit_heads.model.vit_dim = 32
+        cfg_vit_heads.model.vit_heads = 5  # 不能整除
+        with self.assertRaises(ValueError):
+            cfg_vit_heads.validate()
 
     def test_find_best_checkpoint_priority(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -500,6 +559,200 @@ class TestDatasetAndModel(unittest.TestCase):
             )
             self.assertEqual(pred_map.shape, (h, w))
             self.assertTrue(np.isfinite(pred_map).all())
+
+    def test_gru_standalone_forward_equivalence_and_factory(self) -> None:
+        import torch
+        from gru_vit_sm.models import GRU_SM_Regressor, build_model, count_trainable_parameters
+
+        cfg = ProjectConfig()
+        cfg.model.arch = "gru"
+        cfg.model.spatial_mode = "full_frame"
+        cfg.model.sequence_length = 10
+        cfg.model.gru_hidden_dim = 64
+        cfg.model.gru_num_layers = 2
+        cfg.model.dropout_rate = 0.2
+        cfg.validate()
+
+        model = build_model(cfg, torch.device("cpu"))
+        self.assertIsInstance(model, GRU_SM_Regressor)
+        # 2 层 GRU (input=11, hidden=64) + Linear(64, 1)
+        expected_params = (
+            3 * (11 * 64 + 64 * 64 + 64 + 64)
+            + 3 * (64 * 64 + 64 * 64 + 64 + 64)
+            + (64 * 1 + 1)
+        )
+        self.assertEqual(count_trainable_parameters(model), expected_params)
+
+        model.eval()
+        x_5d = torch.randn(2, 10, 11, 5, 6)
+        with torch.no_grad():
+            out_5d = model(x_5d)
+            # 校验 5D 输出与逐像元 3D 调用严格等价
+            pixel_seq = x_5d[1, :, :, 3, 4].unsqueeze(0)  # (1, 10, 11)
+            out_3d = model(pixel_seq)
+        self.assertEqual(tuple(out_5d.shape), (2, 1, 5, 6))
+        self.assertEqual(tuple(out_3d.shape), (1, 1))
+        torch.testing.assert_close(out_5d[1, :, 3, 4], out_3d[0])
+
+    def test_vit_standalone_forward_param_count_and_factory(self) -> None:
+        import torch
+        from gru_vit_sm.models import ViT_SM_Regressor, build_model, count_trainable_parameters
+
+        cfg = ProjectConfig()
+        cfg.model.arch = "vit"
+        cfg.model.spatial_mode = "full_frame"
+        cfg.model.sequence_length = 1
+        cfg.model.patch_size = 16
+        cfg.model.vit_dim = 32
+        cfg.model.vit_depth = 2
+        cfg.model.vit_heads = 4
+        cfg.model.vit_mlp_dim = 2048
+        cfg.model.dropout_rate = 0.1
+        cfg.validate()
+
+        model = build_model(cfg, torch.device("cpu"))
+        self.assertIsInstance(model, ViT_SM_Regressor)
+        # 严格对齐原始 Notebook Cell 10 输出的参数量 385,505
+        self.assertEqual(count_trainable_parameters(model), 385505)
+        self.assertEqual(model.num_patches, 99)
+
+        model.eval()
+        x_5d = torch.randn(2, 1, 11, 144, 176)
+        x_4d = x_5d[:, 0]
+        with torch.no_grad():
+            out_5d = model(x_5d)
+            out_4d = model(x_4d)
+        self.assertEqual(tuple(out_5d.shape), (2, 1, 144, 176))
+        torch.testing.assert_close(out_5d, out_4d)
+
+    @unittest.skipUnless(HAS_SKLEARN, "scikit-learn 未安装")
+    def test_gru_and_vit_end_to_end_cpu_train_eval_predict(self) -> None:
+        """在轻量合成数据与 CPU 上验证独立 GRU 与独立 ViT 训练、评估、逐日 R² 与全幅推理全流程。"""
+        import numpy as np
+        import torch
+        from gru_vit_sm.data.dataset import build_dataloaders
+        from gru_vit_sm.data.preprocessing import DataPreprocessor, PreparedData
+        from gru_vit_sm.evaluation.evaluator import evaluate_daily_r2, evaluate_loader
+        from gru_vit_sm.inference.predictor import predict_full_frame
+        from gru_vit_sm.models import build_model, load_model_weights
+        from gru_vit_sm.training.trainer import Trainer
+
+        rng = np.random.default_rng(13)
+        t_total, c, h, w = 14, 11, 20, 26
+        X_raw = rng.normal(size=(t_total, c, h, w)).astype(np.float32)
+        y_raw = rng.uniform(0.05, 0.45, size=(t_total, 1, h, w)).astype(np.float32)
+        y_raw[:, :, 0, 0] = np.nan
+
+        cases = [
+            ("gru", 3, 1, 20, 26),
+            ("vit", 1, 16, 32, 32),
+        ]
+        for arch, seq_len, patch_size, exp_pad_h, exp_pad_w in cases:
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmpdir:
+                cfg = ProjectConfig()
+                cfg.data.orig_img_h = h
+                cfg.data.orig_img_w = w
+                cfg.data.num_timesteps = t_total
+                cfg.model.arch = arch
+                cfg.model.spatial_mode = "full_frame"
+                cfg.model.sequence_length = seq_len
+                cfg.model.patch_size = patch_size
+                cfg.model.gru_hidden_dim = 16
+                cfg.model.gru_num_layers = 2
+                cfg.model.vit_dim = 16
+                cfg.model.vit_heads = 4
+                cfg.model.vit_depth = 1
+                cfg.model.vit_mlp_dim = 32
+                cfg.model.dropout_rate = 0.1
+                cfg.train.batch_size = 2
+                cfg.train.epochs = 1
+                cfg.train.warmup_epochs = 1
+                cfg.train.use_amp = False
+                cfg.train.preload_to_gpu = False
+                cfg.train.device = "cpu"
+                cfg.output.output_dir = tmpdir
+                cfg.output.checkpoint_dir = str(Path(tmpdir) / "checkpoints")
+                cfg.output.evaluation_dir = str(Path(tmpdir) / "evaluation")
+                cfg.output.prediction_dir = str(Path(tmpdir) / "predictions")
+                cfg.output.figure_dir = str(Path(tmpdir) / "figures")
+                cfg.validate()
+                self.assertEqual((cfg.padded_h, cfg.padded_w), (exp_pad_h, exp_pad_w))
+
+                prep = DataPreprocessor(
+                    feature_names=cfg.feature_names,
+                    orig_img_h=h,
+                    orig_img_w=w,
+                    padded_h=cfg.padded_h,
+                    padded_w=cfg.padded_w,
+                )
+                prep.fit(X_raw[:8], y_raw[:8])
+                X_tr = prep.transform_inputs(X_raw[:8])
+                X_va = prep.transform_inputs(X_raw[8:11])
+                X_te = prep.transform_inputs(X_raw[11:])
+                y_tr = prep.transform_target(y_raw[:8])
+                y_va = prep.transform_target(y_raw[8:11])
+                y_te = prep.transform_target(y_raw[11:])
+
+                prepared = PreparedData(
+                    X_train=X_tr,
+                    y_train=y_tr,
+                    X_val=X_va,
+                    y_val=y_va,
+                    X_test=X_te,
+                    y_test=y_te,
+                    all_inputs_scaled=np.concatenate([X_tr, X_va, X_te], axis=0),
+                    sm_target_raw=y_raw,
+                    train_indices=np.arange(0, 8),
+                    val_indices=np.arange(8, 11),
+                    test_indices=np.arange(11, 14),
+                    preprocessor=prep,
+                    transform=None,
+                    crs=None,
+                    ref_tif_path=Path(tmpdir),
+                    feature_names=cfg.feature_names,
+                )
+
+                device = torch.device("cpu")
+                loaders = build_dataloaders(prepared, cfg, device=device, splits=("train", "val"))
+                model = build_model(cfg, device)
+                res = Trainer(model=model, cfg=cfg, device=device).fit(loaders["train"], loaders["val"])
+                self.assertTrue(res.best_model_path.exists())
+                self.assertTrue(np.isfinite(res.best_val_loss))
+
+                model2 = build_model(cfg, device)
+                load_model_weights(model2, res.best_model_path, device)
+                eval_loaders = build_dataloaders(prepared, cfg, device=device, splits=("test",))
+                metrics = evaluate_loader(model2, eval_loaders["test"], device, preprocessor=prep, split_name="test")
+                self.assertTrue(np.isfinite(metrics["orig_rmse"]))
+
+                df_r2 = evaluate_daily_r2(
+                    model=model2,
+                    all_inputs_scaled=prepared.all_inputs_scaled,
+                    sm_target_raw=prepared.sm_target_raw,
+                    split_indices=prepared.test_indices,
+                    sequence_length=cfg.model.sequence_length,
+                    prediction_horizon=cfg.model.prediction_horizon,
+                    crop_size=cfg.model.crop_size,
+                    stride=cfg.model.stride,
+                    batch_size=cfg.train.batch_size,
+                    preprocessor=prep,
+                    device=device,
+                    split_name="test",
+                    use_sliding_window=cfg.use_sliding_window,
+                )
+                self.assertEqual(len(df_r2), 3)
+
+                pred_map = predict_full_frame(
+                    model=model2,
+                    input_seq=prepared.all_inputs_scaled[11 - seq_len + 1 : 12],
+                    crop_size=cfg.model.crop_size,
+                    stride=cfg.model.stride,
+                    batch_size=cfg.train.batch_size,
+                    device=device,
+                    use_sliding_window=cfg.use_sliding_window,
+                )
+                self.assertEqual(pred_map.shape, (exp_pad_h, exp_pad_w))
+                self.assertTrue(np.isfinite(pred_map).all())
 
 
 if __name__ == "__main__":
