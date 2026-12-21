@@ -2,9 +2,9 @@
 # 说明：
 #   - 保持项目统一的无泄漏数据流（11 通道纯协变量 + 2017-2023 数据 + 0.7/0.15/0.15 划分 + prediction_horizon=0），
 #     便于与 ViT-GRU / CNN-5x5 / GRU 严格同口径对比。
-#   - full_frame 下自动按 patch_size=16 对齐填充：(130, 170) -> (144, 176)（共 9×11=99 个 patch）。
-#   - 模型结构与核心超参对齐原始 Notebook Cell 9/11 (ViT)：
-#     PATCH_SIZE=16, EMBED_DIM=32, NUM_HEADS=4, NUM_LAYERS=2, dim_feedforward=2048,
+#   - full_frame 下自动按 patch_size=8 对齐填充：(130, 170) -> (136, 176)（共 17×22=374 个 patch）。
+#   - 模型结构与核心超参对齐原始 Notebook Cell 9/11 (ViT)，仅将 patch_size 调整为 8、vit_mlp_dim 调整为 256：
+#     PATCH_SIZE=8, EMBED_DIM=32, NUM_HEADS=4, NUM_LAYERS=2, dim_feedforward=256,
 #     dropout=0.1, LR=0.0001, BATCH_SIZE=32, EPOCHS=50, PATIENCE=10
 #   - 若需完全复现原始 Notebook 的 "t-1 -> t" 单步预测，可将 prediction_horizon 设为 1。
 
@@ -31,11 +31,11 @@ data:
 model:
   arch: "vit"
   spatial_mode: "full_frame"
-  patch_size: 16          # 对齐原始 Notebook PATCH_SIZE = 16 -> 自动填充 (144, 176)
-  vit_dim: 32             # 对齐原始 Notebook Cell 9/11 EMBED_DIM = 32（参数量 385,505）
+  patch_size: 8           # Patch 尺寸 8×8 -> 自动填充 (136, 176)（17×22=374 patches，3 级 PixelShuffle(2)）
+  vit_dim: 32             # 对齐原始 Notebook Cell 9/11 EMBED_DIM = 32
   vit_depth: 2            # 对齐原始 Notebook NUM_LAYERS = 2
   vit_heads: 4            # 对齐原始 Notebook NUM_HEADS = 4
-  vit_mlp_dim: 2048       # 对齐 PyTorch nn.TransformerEncoderLayer 默认 dim_feedforward = 2048
+  vit_mlp_dim: 256        # Transformer 前馈层维度（由原 Notebook 默认 2048 调整为 256）
   sequence_length: 1      # 对齐原始 Notebook 单帧图像输入
   prediction_horizon: 0   # 0=对齐项目默认同日模拟；设 1 可对齐原始 Notebook (t-1 -> t)
   output_channels: 1

@@ -20,7 +20,7 @@
 | **ViT-GRU**（默认 / Exp2） | `configs/default.yaml`、`configs/exp2_doy_reg.yaml` | 滑窗 `32×32` (`stride=16`)，填充 `(144, 176)` | `[t-4..t] → t`（`5` / `0`） | `patch=4, dim=384, depth=12, heads=6, mlp=512, gru=256×2, dropout=0.2` | `13,470,176` | `outputs/`、`outputs/exp2_doy_reg/` |
 | **CNN-5×5** | `configs/cnn_5x5.yaml` | 全幅 `(130, 170)` | `t → t`（`1` / `0`） | 严格 `5×5` 感受野，通道 `[64, 128, 256, 512]`，`replicate` 填充 | `246,337` | `outputs/cnn_5x5/` |
 | **GRU**（独立像元级） | `configs/gru.yaml` | 全幅 `(130, 170)`（逐像元独立建模） | `[t-9..t] → t`（`10` / `0`） | `hidden=64, layers=2, dropout=0.2, lr=1e-3, bs=2 (44,200 像元序列/批), AMP=off` | `39,809` | `outputs/gru/` |
-| **ViT**（独立空间） | `configs/vit.yaml` | 全幅按 `patch=16` 填充至 `(144, 176)` | `t → t`（`1` / `0`） | `patch=16 (9×11=99 patches), dim=32, heads=4, depth=2, mlp=2048, dropout=0.1` + 4 级 `PixelShuffle(2)` | `385,505` | `outputs/vit/` |
+| **ViT**（独立空间） | `configs/vit.yaml` | 全幅按 `patch=8` 填充至 `(136, 176)` | `t → t`（`1` / `0`） | `patch=8 (17×22=374 patches), dim=32, heads=4, depth=2, mlp=256, dropout=0.1` + 3 级 `PixelShuffle(2)` | `89,537` | `outputs/vit/` |
 
 > 注：以上模型均严格不含目标 SM 输入，统一使用 `0.7 / 0.15 / 0.15` 时间划分。独立 GRU 与 ViT 抽离自 `Untitled0.ipynb`，如欲复现原 Notebook 的次日预测任务，将对应 YAML 中 `model.prediction_horizon` 设为 `1` 即可。
 
@@ -33,7 +33,7 @@ SM/
 │   ├── exp2_doy_reg.yaml            # ViT-GRU Exp2 实验配置
 │   ├── cnn_5x5.yaml                 # 严格 5×5 感受野 CNN 基准模型配置（sl=1，不含 SM）
 │   ├── gru.yaml                     # 独立像元级 GRU 基准模型配置（sl=10, horizon=0，不含 SM）
-│   └── vit.yaml                     # 独立 ViT 空间基准模型配置（sl=1, horizon=0, t→t, patch=16，不含 SM）
+│   └── vit.yaml                     # 独立 ViT 空间基准模型配置（sl=1, horizon=0, t→t, patch=8，不含 SM）
 ├── data/                            # 遥感栅格数据目录（保持原始数据不变）
 ├── scripts/                         # 可直接运行的命令行入口
 │   ├── train.py                     # 模型训练、预处理器保存与训练曲线绘制
@@ -92,7 +92,7 @@ python scripts/train.py --config configs/cnn_5x5.yaml
 # 训练独立像元级 GRU 基准模型（sequence_length=10，hidden_dim=64，纯协变量不含 SM，输出至 outputs/gru/）
 python scripts/train.py --config configs/gru.yaml
 
-# 训练独立 ViT 空间基准模型（t→t，patch_size=16，embed_dim=32，纯协变量不含 SM，输出至 outputs/vit/）
+# 训练独立 ViT 空间基准模型（t→t，patch_size=8，embed_dim=32，mlp_dim=256，纯协变量不含 SM，输出至 outputs/vit/）
 python scripts/train.py --config configs/vit.yaml
 ```
 
