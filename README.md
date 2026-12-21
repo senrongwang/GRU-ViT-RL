@@ -1,18 +1,19 @@
-# GRU-ViT 土壤湿度时空模拟与降尺度项目
+# GRU-ViT 土壤湿度时空模拟项目
 
-本项目由原始 Notebook `GRU_VIT_SM_SMAP（1209）.ipynb` 重构升级为模块化 Python 工程，采用 **两级空间滑窗 + Vision Transformer (ViT) + GRU + MLP Spatial Decoder** 架构对 SMAP 9km 土壤湿度进行无泄漏时空模拟，并支持整段 GeoTIFF 导出、逐日空间精度分析、指定日期预测可视化以及 1km 高分辨率切片降尺度推理。
+本项目由原始 Notebook `GRU_VIT_SM_SMAP（1209）.ipynb` 重构升级为模块化 Python 工程，采用 **两级空间滑窗 + Vision Transformer (ViT) + GRU + MLP Spatial Decoder** 架构对 SMAP 9km 土壤湿度进行无泄漏时空模拟，并支持整段 GeoTIFF 导出、逐日空间精度分析与指定日期预测可视化。
 
 ## 核心架构与数据流
 
-1. **纯协变量输入（10 通道，不包含目标 SM）**：
-   `[PET, NDVI, Landcover, DEM, Slope, Aspect, Precip, Longitude, Latitude, TimeEncoding]`
+1. **纯协变量输入（默认 `doy_sincos` 11 通道，不包含目标 SM）**：
+   `[PET, NDVI, Landcover, DEM, Slope, Aspect, Precip, Longitude, Latitude, DOY_Sin, DOY_Cos]`
+   （若设 `time_encoding_mode: "linear"`，则使用早期基线的 10 通道单调 `TimeEncoding`）
 2. **第一级（数据加载阶段 · 滑窗裁剪子窗口）**：
    - 先将原始栅格 `(ORIG_IMG_H, ORIG_IMG_W)` = `(130, 170)` 填充至满足滑窗完全覆盖的 `(PADDED_H, PADDED_W)`（默认 `crop_size=32, stride=16` 时为 `(144, 176)`；若 `stride=32` 无重叠时为 `(160, 192)`）；
-   - 再按 `crop_size × crop_size` (`32 × 32`)、步长 `stride` 在空间上滑动，按 `seq_len` 在时间上滑动，裁出输入块 `(seq_len, 10, 32, 32)` 与同位置单日目标块 `(1, 32, 32)`。
+   - 再按 `crop_size × crop_size` (`32 × 32`)、步长 `stride` 在空间上滑动，按 `seq_len` 在时间上滑动，裁出输入块 `(seq_len, C, 32, 32)` 与同位置单日目标块 `(1, 32, 32)`。
 3. **第二级（ViT 内部 Patch 编码 + GRU 时序建模）**：
    - ViT 在 `32 × 32` 子窗口内部按 `4 × 4` patch 切分（共 `8 × 8 = 64` 个 patch），以 CLS token 聚合空间特征；
    - GRU 对 `seq_len` 个时间步进行时序建模，取末步隐状态经 MLP 解码输出 `(1, 32, 32)`；
-   - 全图推理（评估、GeoTIFF 导出、1km 降尺度）自动对所有滑窗子块预测结果按位置进行**重叠平均拼接**并裁切回 `(130, 170)`。
+   - 全图推理（评估、GeoTIFF 导出）自动对所有滑窗子块预测结果按位置进行**重叠平均拼接**并裁切回 `(130, 170)`。
 
 ## 项目结构
 
@@ -21,13 +22,14 @@ SM/
 ├── configs/
 │   ├── default.yaml                 # ViT-GRU 默认配置（两级滑窗 + 周期性 DOY 编码）
 │   ├── exp2_doy_reg.yaml            # ViT-GRU Exp2 实验配置
-│   └── cnn_5x5.yaml                 # 严格 5×5 感受野 CNN 基准模型配置（sl=1，不含 SM）
+│   ├── cnn_5x5.yaml                 # 严格 5×5 感受野 CNN 基准模型配置（sl=1，不含 SM）
+│   ├── gru.yaml                     # 独立像元级 GRU 基准模型配置（sl=10，不含 SM）
+│   └── vit.yaml                     # 独立 ViT 空间基准模型配置（sl=1，patch=16，不含 SM）
 ├── data/                            # 遥感栅格数据目录（保持原始数据不变）
 ├── scripts/                         # 可直接运行的命令行入口
 │   ├── train.py                     # 模型训练、预处理器保存与训练曲线绘制
 │   ├── evaluate.py                  # 整体评估（缩放 + 物理尺度）与全图逐日 R² 统计/直方图
-│   ├── predict.py                   # Train/Val/Test 滑窗拼接 GeoTIFF、单日与指定日期导出
-│   └── downscale.py                 # 1km 单切片或批量目录降尺度推理
+│   └── predict.py                   # Train/Val/Test 滑窗拼接 GeoTIFF、单日与指定日期导出
 ├── src/gru_vit_sm/                  # 核心模块包
 │   ├── config.py                    # Dataclass 配置、最小覆盖填充计算与校验
 │   ├── data/
@@ -37,14 +39,15 @@ SM/
 │   ├── models/
 │   │   ├── factory.py               # 多模型统一工厂 build_model 与权重加载
 │   │   ├── vit_gru.py               # 32×32 子窗口 + 4×4 Patch 的 ViT_GRU_Regressor（Many-to-One）
-│   │   └── cnn.py                   # 严格 5×5 空间感受野的全卷积 CNN_SM_Regressor（不含 SM）
+│   │   ├── cnn.py                   # 严格 5×5 空间感受野的全卷积 CNN_SM_Regressor（不含 SM）
+│   │   ├── gru.py                   # 独立像元级 GRU_SM_Regressor（抽离自原始 Notebook，不含 SM）
+│   │   └── vit.py                   # 独立 ViT_SM_Regressor（16×16 Patch + PixelShuffle，不含 SM）
 │   ├── training/
 │   │   └── trainer.py               # 掩码 MSE 训练循环、torchmetrics 验证与早停
 │   ├── evaluation/
 │   │   └── evaluator.py             # 整体指标评估与全图滑窗拼接逐日空间 R² 评估
 │   ├── inference/
-│   │   ├── predictor.py             # 全图滑窗推理拼接、整段与指定日期 GeoTIFF 导出
-│   │   └── downscaler.py            # 1km 空间降尺度推理（单切片 / 批量）
+│   │   └── predictor.py             # 全图滑窗推理拼接、整段与指定日期 GeoTIFF 导出
 │   ├── visualization/
 │   │   └── plots.py                 # 训练曲线、逐日 R² 直方图与空间分布对比图
 │   └── utils/
@@ -76,6 +79,12 @@ python scripts/train.py --config configs/default.yaml --stride 32
 
 # 训练严格 5×5 感受野 CNN 基准模型（sequence_length=1，纯协变量不含 SM，输出至 outputs/cnn_5x5/）
 python scripts/train.py --config configs/cnn_5x5.yaml
+
+# 训练独立像元级 GRU 基准模型（sequence_length=10，hidden_dim=64，纯协变量不含 SM，输出至 outputs/gru/）
+python scripts/train.py --config configs/gru.yaml
+
+# 训练独立 ViT 空间基准模型（sequence_length=1，patch_size=16，embed_dim=32，纯协变量不含 SM，输出至 outputs/vit/）
+python scripts/train.py --config configs/vit.yaml
 ```
 
 训练完成后会自动产出：
@@ -94,19 +103,12 @@ python scripts/evaluate.py --config configs/default.yaml --splits val test --dai
 
 ```bash
 python scripts/predict.py --config configs/default.yaml --splits train val test --sample-val-day 50
-python scripts/predict.py --dates 2021-03-20 2021-06-21 2021-09-23 2021-12-01
+python scripts/predict.py --dates 2023-05-15 2023-07-15 2023-09-15 2023-11-15
 ```
 
-### 4. 1km 空间降尺度推理
+### 4. 全季节 ViT 注意力与 CNN vs. GRU-ViT 对比实验（Fig. 5 / Fig. S5）
 
-```bash
-python scripts/downscale.py --tile-dir path/to/GEE_Exports_1km --tile-name tile_5_4.tif
-python scripts/downscale.py --tile-dir path/to/GEE_Exports_1km --all-tiles --output-dir outputs/downscaled
-```
-
-### 5. 全季节 ViT 注意力与 CNN vs. GRU-ViT 对比实验（Fig. 5 / Fig. S5）
-
-#### 5.1 原始脚本：`scripts/run_attention_experiment.py`
+#### 4.1 原始脚本：`scripts/run_attention_experiment.py`
 
 基于 Patch10（32×32，9 km）对预留的最后 15% 时段（2022-12-14 至 2023-12-31，共 383 天，DJF 108 d / MAM 92 d / JJA 92 d / SON 91 d）做全季节聚合，不挑选单日，同时与严格 5×5 感受野的 CNN 基准对比。脚本会提取 12 层注意力 Rollout，计算季节精度，并缓存绘图数据（`_plot_cache.npz`）。
 
@@ -124,12 +126,12 @@ python scripts/run_attention_experiment.py --use-cache  # 仅用缓存快速重�
 
 同时输出以下表格文件：`SUPPLEMENTARY_TABLES.md`、`seasonal_metrics_last15.csv`、`seasonal_metrics_strict_test.csv`、`attention_distance_stats.csv`、`attention_distance_profile_by_bin.csv`、`per_layer_attention_distance.csv`、`attention_experiment_summary.json`。
 
-#### 5.2 3×3 布局版本：`scripts/run_attention_experiment_3x3.py`
+#### 4.2 3×3 布局版本：`scripts/run_attention_experiment_3x3.py`
 
-与原脚本使用同一套数据。它只读取 5.1 生成的缓存，重新排版绘图，不覆盖原图和原文件。三行的列位置和宽度严格对齐，所有色标都放在对应地图下方；原来的 R/RMSE 双纵轴图拆成两张独立图。
+与原脚本使用同一套数据。它只读取 4.1 生成的缓存，重新排版绘图，不覆盖原图和原文件。三行的列位置和宽度严格对齐，所有色标都放在对应地图下方；原来的 R/RMSE 双纵轴图拆成两张独立图。
 
 ```bash
-python scripts/run_attention_experiment_3x3.py   # 需先运行过 5.1（生成 _plot_cache.npz 与 summary json）
+python scripts/run_attention_experiment_3x3.py   # 需先运行过 4.1（生成 _plot_cache.npz 与 summary json）
 ```
 
 输出目录：`outputs/attention_experiment_3x3/`

@@ -1,4 +1,4 @@
-"""GRU-ViT 土壤湿度时空模拟与降尺度项目。"""
+"""GRU-ViT 土壤湿度时空模拟项目。"""
 
 from .config import ProjectConfig, load_config
 

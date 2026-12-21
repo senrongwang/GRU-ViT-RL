@@ -91,7 +91,7 @@ def main() -> None:
     prepared = prepare_data(cfg)
     loaders = build_dataloaders(prepared, cfg, device=device, splits=("train", "val"))
 
-    # 保存预处理器与解析后的配置，供 evaluate / predict / downscale 复用
+    # 保存预处理器与解析后的配置，供 evaluate / predict 复用
     ckpt_dir = Path(cfg.output.checkpoint_dir)
     prepared.preprocessor.save(ckpt_dir / "preprocessor.pkl")
     cfg.save_json(ckpt_dir / "resolved_config.json")

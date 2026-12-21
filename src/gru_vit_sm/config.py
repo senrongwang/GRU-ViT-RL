@@ -139,27 +139,12 @@ class PredictConfig:
 
 
 @dataclass
-class DownscaleConfig:
-    tile_dir: str = "data/GEE_Exports_1km"
-    pet_subdir: str = "PET_130x170"
-    ndvi_subdir: str = "NDVI_130x170"
-    landcover_subdir: str = "landcover_130x170"
-    dsa_subdir: str = "DEM_Slope_Aspect_130x170"
-    precip_subdir: str = "Precip_130x170"
-    tile_name: str = "tile_5_4.tif"
-    num_timesteps: int = 365
-    start_date: str = "2021-01-01"
-    output_dir: str = "outputs/downscaled"
-
-
-@dataclass
 class ProjectConfig:
     data: DataConfig = field(default_factory=DataConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     train: TrainConfig = field(default_factory=TrainConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     predict: PredictConfig = field(default_factory=PredictConfig)
-    downscale: DownscaleConfig = field(default_factory=DownscaleConfig)
 
     @property
     def use_sliding_window(self) -> bool:
@@ -342,8 +327,9 @@ def load_config(config_path: Optional[str | Path] = None) -> ProjectConfig:
     if not isinstance(raw_cfg, dict):
         raise ValueError("配置文件顶层必须是键值映射结构。")
 
-    valid_sections = {"data", "model", "train", "output", "predict", "downscale"}
-    unknown_sections = set(raw_cfg.keys()) - valid_sections
+    valid_sections = {"data", "model", "train", "output", "predict"}
+    # 兼容历史 resolved_config.json 快照中已废弃的 downscale 节，直接忽略
+    unknown_sections = set(raw_cfg.keys()) - valid_sections - {"downscale"}
     if unknown_sections:
         raise ValueError(f"配置文件包含未识别的顶层节: {sorted(unknown_sections)}")
 
@@ -353,7 +339,6 @@ def load_config(config_path: Optional[str | Path] = None) -> ProjectConfig:
         train=_build_dataclass(TrainConfig, raw_cfg.get("train")),
         output=_build_dataclass(OutputConfig, raw_cfg.get("output")),
         predict=_build_dataclass(PredictConfig, raw_cfg.get("predict")),
-        downscale=_build_dataclass(DownscaleConfig, raw_cfg.get("downscale")),
     )
     cfg.validate()
     return cfg

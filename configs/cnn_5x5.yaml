@@ -73,15 +73,3 @@ predict:
   vmin: 0.0
   vmax: 0.5
   nodata_value: -9999.0
-
-downscale:
-  tile_dir: "data/GEE_Exports_1km"
-  pet_subdir: "PET_130x170"
-  ndvi_subdir: "NDVI_130x170"
-  landcover_subdir: "landcover_130x170"
-  dsa_subdir: "DEM_Slope_Aspect_130x170"
-  precip_subdir: "Precip_130x170"
-  tile_name: "tile_5_4.tif"
-  num_timesteps: 365
-  start_date: "2021-01-01"
-  output_dir: "outputs/cnn_5x5/downscaled"
