@@ -1,0 +1,86 @@
+# 实验 2（Exp2）：周期性 DOY 编码 sin/cos(2π·DOY/365.25) + 增强正则化 (dropout=0.2, weight_decay=0.05)
+# 独立输出至 outputs/exp2_doy_reg/，保留 Exp1 结果用于严格对照评估
+
+data:
+  data_dir: "data"
+  pet_file: "PET_1723_9km.tif"
+  ndvi_file: "NDVI_1723_9km.tif"
+  precip_file: "CHIRPS_Precip_1723_9km.tif"
+  sm_file: "SMAP_SM_1723_9km.tif"
+  landcover_file: "Landcover_2019_9km.tif"
+  dsa_file: "DEM_Slope_Aspect_9km.tif"
+  lon_file: "lon.tif"
+  lat_file: "lat.tif"
+  orig_img_h: 130
+  orig_img_w: 170
+  num_timesteps: 2556
+  start_date: "2017-01-01"
+  time_encoding_mode: "doy_sincos"
+  clip_ndvi: true
+  train_ratio: 0.8
+  val_ratio: 0.1
+  target_scaler_type: "minmax"
+
+model:
+  crop_size: 32
+  stride: 16
+  patch_size: 4
+  vit_dim: 384
+  vit_depth: 12
+  vit_heads: 6
+  vit_mlp_dim: 512
+  sequence_length: 5
+  prediction_horizon: 0
+  gru_hidden_dim: 256
+  gru_num_layers: 2
+  output_channels: 1
+  dropout_rate: 0.2
+
+train:
+  batch_size: 512
+  epochs: 50
+  learning_rate: 0.0003
+  min_lr: 0.000001
+  warmup_epochs: 3
+  scheduler: "cosine"
+  weight_decay: 0.05
+  grad_clip_norm: 1.0
+  use_amp: true
+  amp_dtype: "bfloat16"
+  preload_to_gpu: true
+  early_stopping_patience: 10
+  min_delta: 0.000005
+  num_workers: 0
+  pin_memory: true
+  seed: 42
+  device: "auto"
+  save_epoch_checkpoints: false
+
+output:
+  output_dir: "outputs/exp2_doy_reg"
+  checkpoint_dir: "outputs/exp2_doy_reg/checkpoints"
+  evaluation_dir: "outputs/exp2_doy_reg/evaluation"
+  prediction_dir: "outputs/exp2_doy_reg/predictions"
+  figure_dir: "outputs/exp2_doy_reg/figures"
+
+predict:
+  specific_dates:
+    - "2023-05-15"
+    - "2023-07-15"
+    - "2023-09-15"
+    - "2023-11-15"
+  vmin: 0.0
+  vmax: 0.5
+  nodata_value: -9999.0
+
+downscale:
+  tile_dir: "data/GEE_Exports_1km"
+  pet_subdir: "PET_130x170"
+  ndvi_subdir: "NDVI_130x170"
+  landcover_subdir: "landcover_130x170"
+  dsa_subdir: "DEM_Slope_Aspect_130x170"
+  precip_subdir: "Precip_130x170"
+  tile_name: "tile_5_4.tif"
+  num_timesteps: 365
+  start_date: "2021-01-01"
+  output_dir: "outputs/exp2_doy_reg/downscaled"

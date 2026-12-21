@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Outputs & artifacts
+outputs/
+model/
+/data/
+*.tif
+*.tiff
+*.npz
+*.zip
+*.pdf
+*.pth
+*.pt
+*.pkl
+*.joblib
+*.png
+*.csv
+
+# Documentation (only keep root README.md)
+*.md
+!/README.md
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/

@@ -1,0 +1,87 @@
+# 5×5 感受野 CNN 土壤湿度模拟基准实验配置（纯协变量不含 SM，sequence_length=1，低显存友好）
+# 架构要点：
+#   - 继承 Benchmark_models/cnn_model.py 四阶段通道容量 (64 -> 128 -> 256 -> 512 -> 1) 与 Conv+BN+ReLU 范式
+#   - 移除 MaxPool2d 与全局池化，改为前 2 层 3×3 卷积 + 后续 1×1 卷积，严格保证每个输出像元感受野为 5×5
+#   - 全幅 (130×170) 直接前向输出，无切片拼缝伪影，与逐像元 5×5 邻域回归数学等价
+#   - 输入特征严格不含目标 SM：
+#     doy_sincos 模式（11 通道）：PET, NDVI, Landcover, DEM, Slope, Aspect, Precip, Lon, Lat, DOY_Sin, DOY_Cos
+
+data:
+  data_dir: "data"
+  pet_file: "PET_1723_9km.tif"
+  ndvi_file: "NDVI_1723_9km.tif"
+  precip_file: "CHIRPS_Precip_1723_9km.tif"
+  sm_file: "SMAP_SM_1723_9km.tif"
+  landcover_file: "Landcover_2019_9km.tif"
+  dsa_file: "DEM_Slope_Aspect_9km.tif"
+  lon_file: "lon.tif"
+  lat_file: "lat.tif"
+  orig_img_h: 130
+  orig_img_w: 170
+  num_timesteps: 2556
+  start_date: "2017-01-01"
+  time_encoding_mode: "doy_sincos"
+  clip_ndvi: true
+  train_ratio: 0.8
+  val_ratio: 0.1
+  target_scaler_type: "minmax"
+
+model:
+  arch: "cnn"
+  spatial_mode: "full_frame"
+  sequence_length: 1
+  prediction_horizon: 0
+  output_channels: 1
+  dropout_rate: 0.1
+  cnn_channels: [64, 128, 256, 512]
+  cnn_receptive_field: 5
+  cnn_padding_mode: "replicate"
+
+train:
+  batch_size: 32          # 全幅单日输入 (32×11×130×170)，显存占用约 3-4 GB，适配并行训练场景
+  epochs: 100
+  learning_rate: 0.001    # 对齐原 Benchmark_models/cnn_train.py 初始学习率
+  min_lr: 0.000001
+  warmup_epochs: 3
+  scheduler: "cosine"
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  use_amp: true
+  amp_dtype: "bfloat16"
+  preload_to_gpu: false   # 按批从内存流式送入 GPU，避免额外占用 2+ GB 常驻显存
+  early_stopping_patience: 15
+  min_delta: 0.000005
+  num_workers: 0
+  pin_memory: true
+  seed: 42
+  device: "auto"
+  save_epoch_checkpoints: false
+
+output:
+  output_dir: "outputs/cnn_5x5"
+  checkpoint_dir: "outputs/cnn_5x5/checkpoints"
+  evaluation_dir: "outputs/cnn_5x5/evaluation"
+  prediction_dir: "outputs/cnn_5x5/predictions"
+  figure_dir: "outputs/cnn_5x5/figures"
+
+predict:
+  specific_dates:
+    - "2023-05-15"
+    - "2023-07-15"
+    - "2023-09-15"
+    - "2023-11-15"
+  vmin: 0.0
+  vmax: 0.5
+  nodata_value: -9999.0
+
+downscale:
+  tile_dir: "data/GEE_Exports_1km"
+  pet_subdir: "PET_130x170"
+  ndvi_subdir: "NDVI_130x170"
+  landcover_subdir: "landcover_130x170"
+  dsa_subdir: "DEM_Slope_Aspect_130x170"
+  precip_subdir: "Precip_130x170"
+  tile_name: "tile_5_4.tif"
+  num_timesteps: 365
+  start_date: "2021-01-01"
+  output_dir: "outputs/cnn_5x5/downscaled"

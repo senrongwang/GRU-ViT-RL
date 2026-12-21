@@ -1,0 +1,91 @@
+# GRU-ViT 土壤湿度模拟项目默认配置（周期性 DOY 编码 + 增强正则化 + 48GB RTX 4090 优化）
+# 两级空间架构：
+#   第一级（数据加载阶段）：原始栅格 (130, 170) -> 填充至 (PADDED_H, PADDED_W) -> 滑窗裁剪 32×32 子窗口
+#   第二级（ViT 内部编码）：在 32×32 子窗口内按 4×4 patch 切分（共 8×8=64 个 patch）
+# 输入特征固定不含目标 SM：
+#   doy_sincos 模式（默认，11 通道）：PET, NDVI, Landcover, DEM, Slope, Aspect, Precip, Lon, Lat, DOY_Sin, DOY_Cos
+
+data:
+  data_dir: "data"
+  pet_file: "PET_1723_9km.tif"
+  ndvi_file: "NDVI_1723_9km.tif"
+  precip_file: "CHIRPS_Precip_1723_9km.tif"
+  sm_file: "SMAP_SM_1723_9km.tif"
+  landcover_file: "Landcover_2019_9km.tif"
+  dsa_file: "DEM_Slope_Aspect_9km.tif"
+  lon_file: "lon.tif"
+  lat_file: "lat.tif"
+  orig_img_h: 130
+  orig_img_w: 170
+  num_timesteps: 2556
+  start_date: "2017-01-01"
+  # 周期性年日编码 sin/cos(2π·DOY/365.25)，消除跨年份外推时的单调分布偏移；可选 "doy_sincos" | "linear"
+  time_encoding_mode: "doy_sincos"
+  clip_ndvi: true
+  train_ratio: 0.8
+  val_ratio: 0.1
+  target_scaler_type: "minmax"  # 可选: "minmax" | "standard"
+
+model:
+  crop_size: 32           # 第一级滑窗子窗口尺寸 (32×32)
+  stride: 16              # 第一级滑窗步长（16 表示 50% 重叠 -> 填充尺寸 144×176）
+  patch_size: 4           # 第二级 ViT 内部 patch 尺寸 (4×4，共 8×8=64 patches)
+  vit_dim: 384
+  vit_depth: 12
+  vit_heads: 6
+  vit_mlp_dim: 512
+  sequence_length: 5      # 输入时间序列长度 S -> 输出对应单日目标 (1, 32, 32)
+  prediction_horizon: 0   # 0 = 预测序列末日 (t+S-1)；k >= 1 = 预测未来第 k 天
+  gru_hidden_dim: 256
+  gru_num_layers: 2
+  output_channels: 1
+  dropout_rate: 0.2       # 提高 Dropout 抑制过拟合（Exp1 为 0.1）
+
+train:
+  batch_size: 512
+  epochs: 50
+  learning_rate: 0.0003
+  min_lr: 0.000001
+  warmup_epochs: 3
+  scheduler: "cosine"     # 可选: "cosine" | "none"
+  weight_decay: 0.05      # 提高 Weight Decay 抑制过拟合（Exp1 为 0.01）
+  grad_clip_norm: 1.0
+  use_amp: true
+  amp_dtype: "bfloat16"
+  preload_to_gpu: true
+  early_stopping_patience: 10
+  min_delta: 0.000005
+  num_workers: 0
+  pin_memory: true
+  seed: 42
+  device: "auto"
+  save_epoch_checkpoints: false
+
+output:
+  output_dir: "outputs"
+  checkpoint_dir: "outputs/checkpoints"
+  evaluation_dir: "outputs/evaluation"
+  prediction_dir: "outputs/predictions"
+  figure_dir: "outputs/figures"
+
+predict:
+  specific_dates:
+    - "2023-05-15"
+    - "2023-07-15"
+    - "2023-09-15"
+    - "2023-11-15"
+  vmin: 0.0
+  vmax: 0.5
+  nodata_value: -9999.0
+
+downscale:
+  tile_dir: "data/GEE_Exports_1km"
+  pet_subdir: "PET_130x170"
+  ndvi_subdir: "NDVI_130x170"
+  landcover_subdir: "landcover_130x170"
+  dsa_subdir: "DEM_Slope_Aspect_130x170"
+  precip_subdir: "Precip_130x170"
+  tile_name: "tile_5_4.tif"
+  num_timesteps: 365
+  start_date: "2021-01-01"
+  output_dir: "outputs/downscaled"
