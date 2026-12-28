@@ -116,7 +116,7 @@ class SpatioTemporalDataset(Dataset):
 
 class FastSlidingWindowLoader:
     """
-    面向大显存 GPU（如 48GB RTX 4090）的高速向量化滑窗批量加载器：
+    面向大显存 GPU 的高速向量化滑窗批量加载器：
     将完整填充栅格一次性常驻显存，通过零拷贝 unfold 视图在 GPU 上直接批量索引
     (B, seq_len, C, crop_size, crop_size) 与 (B, 1, crop_size, crop_size)，
     消除 Python __getitem__ 逐样本循环与 CPU->GPU 带宽瓶颈。

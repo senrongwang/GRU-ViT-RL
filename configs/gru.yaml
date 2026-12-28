@@ -1,11 +1,10 @@
-# 单独 GRU 像元级时序土壤湿度模拟基线配置（抽离自原始 Notebook GRUModel，纯协变量不含 SM）
+# 独立 GRU 像元级时序土壤湿度模拟基准配置（纯协变量不含 SM）
 # 说明：
-#   - 保持项目统一的无泄漏数据流（11 通道纯协变量 + 2017-2023 数据 + 0.7/0.15/0.15 划分 + prediction_horizon=0），
+#   - 采用项目统一的无泄漏数据流（11 通道纯协变量 + 2017-2023 数据 + 0.7/0.15/0.15 划分 + prediction_horizon=0），
 #     便于与 ViT-GRU / CNN-5x5 / ViT 严格同口径对比。
-#   - 模型结构与核心超参对齐原始 Notebook Cell 5 (GRUModel)：
-#     SEQ_LENGTH=10, HIDDEN_DIM=64, NUM_LAYERS=2, DROPOUT=0.2, LR=0.001, PATIENCE=10
-#   - 若需完全复现原始 Notebook 的 "前 10 天预测次日 (t-10..t-1 -> t)"，可将 prediction_horizon 设为 1。
-#   - full_frame 下 batch_size=2 对应 2 × 130 × 170 = 44,200 条像元序列/批，接近原始 Notebook 的 BATCH_SIZE=40000。
+#   - 核心结构与超参：sequence_length=10, hidden_dim=64, num_layers=2, dropout=0.2, lr=0.001, patience=10。
+#   - 若需执行 "前 10 天预测次日 (t-10..t-1 -> t)"，可将 prediction_horizon 设为 1。
+#   - full_frame 下 batch_size=2 对应 2 × 130 × 170 = 44,200 条像元序列/批。
 
 data:
   data_dir: "data"
@@ -30,26 +29,26 @@ data:
 model:
   arch: "gru"
   spatial_mode: "full_frame"
-  sequence_length: 10     # 对齐原始 Notebook SEQ_LENGTH = 10
-  prediction_horizon: 0   # 0=对齐项目默认同日模拟；设 1 可对齐原始 Notebook (t-10..t-1 -> t)
-  gru_hidden_dim: 64      # 对齐原始 Notebook HIDDEN_DIM = 64
-  gru_num_layers: 2       # 对齐原始 Notebook NUM_LAYERS = 2
+  sequence_length: 10     # 输入历史时间步长度
+  prediction_horizon: 0   # 0=同日模拟；>=1 为提前 k 天预测
+  gru_hidden_dim: 64      # GRU 隐层维度
+  gru_num_layers: 2       # GRU 堆叠层数
   output_channels: 1
-  dropout_rate: 0.2       # 对齐原始 Notebook DROPOUT = 0.2
+  dropout_rate: 0.2
 
 train:
-  batch_size: 2           # 全幅 2×130×170 = 44,200 像元序列/批（接近原 Notebook 40,000）
-  epochs: 50              # 原 Notebook Cell 5 为演示设 2 轮，Cell 7 注释为 20 轮；此处设为 50 并配合早停
-  learning_rate: 0.001    # 对齐原始 Notebook LEARNING_RATE = 0.001
+  batch_size: 2           # 全幅 2×130×170 = 44,200 像元序列/批
+  epochs: 50              # 最大训练轮数（配合早停）
+  learning_rate: 0.001
   min_lr: 0.000001
   warmup_epochs: 3
   scheduler: "cosine"
-  weight_decay: 0.0       # 对齐原始 Notebook Adam（无权重衰减）
+  weight_decay: 0.0       # AdamW 权重衰减（此处设为 0）
   grad_clip_norm: 1.0
   use_amp: false          # 避免 PyTorch 2.1 autocast 下 nn.GRU 隐式转 FP16（无 GradScaler）
   amp_dtype: "bfloat16"
   preload_to_gpu: false
-  early_stopping_patience: 10  # 对齐原始 Notebook EarlyStopping patience = 10
+  early_stopping_patience: 10
   min_delta: 0.000005
   num_workers: 0
   pin_memory: true

@@ -23,10 +23,12 @@ model/
 *.joblib
 *.png
 *.csv
+*.xlsx
 
-# Documentation (only keep root README.md)
+# Documentation (keep root bilingual READMEs)
 *.md
 !/README.md
+!/README_CN.md
 
 # Jupyter
 .ipynb_checkpoints/

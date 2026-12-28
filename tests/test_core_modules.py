@@ -129,6 +129,19 @@ class TestConfigAndUtils(unittest.TestCase):
             cfg3.validate()
 
     @unittest.skipUnless(HAS_YAML, "PyYAML 未安装")
+    def test_load_demo_synthetic_yaml(self) -> None:
+        cfg = load_config(PROJECT_ROOT / "configs" / "demo_synthetic.yaml")
+        self.assertEqual(cfg.model.arch, "vit_gru")
+        self.assertTrue(cfg.use_sliding_window)
+        self.assertEqual(cfg.data.orig_img_h, 40)
+        self.assertEqual(cfg.data.orig_img_w, 48)
+        self.assertEqual(cfg.data.num_timesteps, 36)
+        self.assertAlmostEqual(cfg.data.train_ratio, 0.7)
+        self.assertAlmostEqual(cfg.data.val_ratio, 0.15)
+        self.assertEqual(cfg.padded_h, 48)
+        self.assertEqual(cfg.padded_w, 48)
+
+    @unittest.skipUnless(HAS_YAML, "PyYAML 未安装")
     def test_load_gru_and_vit_yaml(self) -> None:
         gru_cfg = load_config(PROJECT_ROOT / "configs" / "gru.yaml")
         self.assertEqual(gru_cfg.model.arch, "gru")
@@ -146,8 +159,10 @@ class TestConfigAndUtils(unittest.TestCase):
 
         vit_cfg = load_config(PROJECT_ROOT / "configs" / "vit.yaml")
         self.assertEqual(vit_cfg.model.arch, "vit")
-        self.assertEqual(vit_cfg.model.spatial_mode, "full_frame")
-        self.assertFalse(vit_cfg.use_sliding_window)
+        self.assertEqual(vit_cfg.model.spatial_mode, "sliding_window")
+        self.assertTrue(vit_cfg.use_sliding_window)
+        self.assertEqual(vit_cfg.model.crop_size, 32)
+        self.assertEqual(vit_cfg.model.stride, 16)
         self.assertEqual(vit_cfg.model.sequence_length, 1)
         self.assertEqual(vit_cfg.model.patch_size, 8)
         self.assertEqual(vit_cfg.model.vit_dim, 32)
@@ -155,7 +170,7 @@ class TestConfigAndUtils(unittest.TestCase):
         self.assertEqual(vit_cfg.model.vit_heads, 4)
         self.assertEqual(vit_cfg.model.vit_mlp_dim, 256)
         self.assertAlmostEqual(vit_cfg.model.dropout_rate, 0.1)
-        self.assertEqual(vit_cfg.padded_h, 136)
+        self.assertEqual(vit_cfg.padded_h, 144)
         self.assertEqual(vit_cfg.padded_w, 176)
         self.assertEqual(vit_cfg.num_channels, 11)
         self.assertEqual(vit_cfg.model_display_name, "ViT")
@@ -286,6 +301,50 @@ class TestDataModules(unittest.TestCase):
         y_inv = prep.inverse_transform_target(y_s[:, :, :30, :30])
         valid = np.isfinite(y)
         np.testing.assert_allclose(y_inv[valid], y[valid], atol=1e-5)
+
+    @unittest.skipUnless(HAS_SKLEARN, "scikit-learn 未安装")
+    def test_preprocessor_scaler_ignores_padding_zeros(self) -> None:
+        """验证 StandardScaler 仅在未填充原始像元上拟合，且填充区在变换后严格为 0.0。"""
+        import numpy as np
+        from gru_vit_sm.data.preprocessing import DataPreprocessor
+
+        rng = np.random.default_rng(123)
+        X = (1000.0 + rng.normal(loc=0.0, scale=15.0, size=(6, 11, 20, 24))).astype(np.float32)
+        y = rng.uniform(0.05, 0.45, size=(6, 1, 20, 24)).astype(np.float32)
+
+        prep = DataPreprocessor(
+            feature_names=[f"f{i}" for i in range(11)],
+            orig_img_h=20,
+            orig_img_w=24,
+            padded_h=32,
+            padded_w=32,
+        )
+        prep.fit(X, y)
+        for c in range(11):
+            expected_mean = float(np.mean(X[:, c, :, :]))
+            expected_std = float(np.std(X[:, c, :, :]))
+            self.assertAlmostEqual(float(prep.input_scalers[c].mean_[0]), expected_mean, places=3)
+            self.assertAlmostEqual(float(prep.input_scalers[c].scale_[0]), expected_std, places=3)
+
+        X_s = prep.transform_inputs(X)
+        self.assertEqual(X_s.shape, (6, 11, 32, 32))
+        np.testing.assert_array_equal(X_s[:, :, 20:, :], 0.0)
+        np.testing.assert_array_equal(X_s[:, :, :, 24:], 0.0)
+
+    def test_data_submodules_import_without_torch(self) -> None:
+        """验证在无 torch 环境下仍可正常导入 raster_io 与 preprocessing 模块。"""
+        import subprocess
+
+        code = (
+            "import sys; sys.modules['torch'] = None; "
+            f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+            "import gru_vit_sm.data.raster_io; "
+            "import gru_vit_sm.data.preprocessing; "
+            "print('OK')"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("OK", res.stdout)
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "PyTorch 或 NumPy 未安装")
@@ -612,7 +671,7 @@ class TestDatasetAndModel(unittest.TestCase):
 
         model = build_model(cfg, torch.device("cpu"))
         self.assertIsInstance(model, ViT_SM_Regressor)
-        # 严格对齐原始 Notebook Cell 10 输出的参数量 385,505
+        # 校验 full_frame + patch_size=16 (9×11=99 patches, 4 级 PixelShuffle) 解析参数量 385,505
         self.assertEqual(count_trainable_parameters(model), 385505)
         self.assertEqual(model.num_patches, 99)
 
@@ -625,9 +684,29 @@ class TestDatasetAndModel(unittest.TestCase):
         self.assertEqual(tuple(out_5d.shape), (2, 1, 144, 176))
         torch.testing.assert_close(out_5d, out_4d)
 
+        # 校验 configs/vit.yaml 滑窗配置 (32×32, stride=16, patch_size=8, mlp_dim=256)
+        cfg_sw = ProjectConfig()
+        cfg_sw.model.arch = "vit"
+        cfg_sw.model.spatial_mode = "sliding_window"
+        cfg_sw.model.crop_size = 32
+        cfg_sw.model.stride = 16
+        cfg_sw.model.sequence_length = 1
+        cfg_sw.model.patch_size = 8
+        cfg_sw.model.vit_dim = 32
+        cfg_sw.model.vit_depth = 2
+        cfg_sw.model.vit_heads = 4
+        cfg_sw.model.vit_mlp_dim = 256
+        cfg_sw.model.dropout_rate = 0.1
+        cfg_sw.validate()
+        model_sw = build_model(cfg_sw, torch.device("cpu"))
+        self.assertEqual(model_sw.num_patches, 16)
+        self.assertEqual(count_trainable_parameters(model_sw), 78081)
+        out_sw = model_sw(torch.randn(2, 1, 11, 32, 32))
+        self.assertEqual(tuple(out_sw.shape), (2, 1, 32, 32))
+
     @unittest.skipUnless(HAS_SKLEARN, "scikit-learn 未安装")
     def test_gru_and_vit_end_to_end_cpu_train_eval_predict(self) -> None:
-        """在轻量合成数据与 CPU 上验证独立 GRU 与独立 ViT 训练、评估、逐日 R² 与全幅推理全流程。"""
+        """在轻量合成数据与 CPU 上验证独立 GRU（全幅）与独立 ViT（全幅及滑窗）端到端流程。"""
         import numpy as np
         import torch
         from gru_vit_sm.data.dataset import build_dataloaders
@@ -644,17 +723,20 @@ class TestDatasetAndModel(unittest.TestCase):
         y_raw[:, :, 0, 0] = np.nan
 
         cases = [
-            ("gru", 3, 1, 20, 26),
-            ("vit", 1, 16, 32, 32),
+            ("gru", 3, 1, 20, 26, "full_frame"),
+            ("vit", 1, 16, 32, 32, "full_frame"),
+            ("vit", 1, 8, 32, 32, "sliding_window"),
         ]
-        for arch, seq_len, patch_size, exp_pad_h, exp_pad_w in cases:
-            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmpdir:
+        for arch, seq_len, patch_size, exp_pad_h, exp_pad_w, spatial_mode in cases:
+            with self.subTest(arch=arch, spatial_mode=spatial_mode), tempfile.TemporaryDirectory() as tmpdir:
                 cfg = ProjectConfig()
                 cfg.data.orig_img_h = h
                 cfg.data.orig_img_w = w
                 cfg.data.num_timesteps = t_total
                 cfg.model.arch = arch
-                cfg.model.spatial_mode = "full_frame"
+                cfg.model.spatial_mode = spatial_mode
+                cfg.model.crop_size = 32
+                cfg.model.stride = 16
                 cfg.model.sequence_length = seq_len
                 cfg.model.patch_size = patch_size
                 cfg.model.gru_hidden_dim = 16

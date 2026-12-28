@@ -91,7 +91,7 @@ class ModelConfig:
     gru_num_layers: int = 2
     output_channels: int = 1
     dropout_rate: float = 0.2
-    # CNN 专属参数（继承 Benchmark_models/cnn_model.py 四阶段通道，默认严格 5×5 感受野）
+    # CNN 专属参数（四阶段通道设计，默认严格 5×5 感受野）
     cnn_channels: List[int] = field(default_factory=lambda: [64, 128, 256, 512])
     cnn_receptive_field: int = 5
     cnn_padding_mode: str = "replicate"

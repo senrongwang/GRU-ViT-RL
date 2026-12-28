@@ -1,12 +1,9 @@
-"""数据加载、预处理与 PyTorch Dataset 模块。"""
+"""数据加载、预处理与 PyTorch Dataset 模块（dataset 相关导出采用延迟加载以避免强依赖 torch）。"""
 
-from .dataset import (
-    FastFullFrameLoader,
-    FastSlidingWindowLoader,
-    FullFrameTemporalDataset,
-    SpatioTemporalDataset,
-    build_dataloaders,
-)
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from .preprocessing import (
     DataPreprocessor,
     PreparedData,
@@ -26,6 +23,32 @@ from .raster_io import (
     stitch_windows,
     unpad_data,
 )
+
+if TYPE_CHECKING:
+    from .dataset import (
+        FastFullFrameLoader,
+        FastSlidingWindowLoader,
+        FullFrameTemporalDataset,
+        SpatioTemporalDataset,
+        build_dataloaders,
+    )
+
+_DATASET_EXPORTS = {
+    "FastFullFrameLoader",
+    "FastSlidingWindowLoader",
+    "FullFrameTemporalDataset",
+    "SpatioTemporalDataset",
+    "build_dataloaders",
+}
+
+
+def __getattr__(name: str):
+    if name in _DATASET_EXPORTS:
+        from . import dataset
+
+        return getattr(dataset, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "DataPreprocessor",

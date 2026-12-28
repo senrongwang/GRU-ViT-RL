@@ -1,29 +1,23 @@
 """Full-season (zero cherry-picking) ViT Attention Rollout & CNN vs. GRU-ViT comparison experiment.
 
-Completely replaces single-day case selection with full-season aggregation across ALL 383 days
+Replaces single-day case selection with full-season aggregation across ALL 383 days
 of the withheld last-15% period (2022-12-14 to 2023-12-31: DJF 108d, MAM 92d, JJA 92d, SON 91d),
-plus companion statistics for the strict 10% test split (2023-04-19 to 2023-12-31, 257d).
+plus companion statistics for the exact test split recorded in the loaded checkpoint's
+`resolved_config.json` (default repository configs use a 70% / 15% / 15% chronological split).
 
 Outputs (saved under `outputs/attention_experiment/`):
 1. Publication-grade IEEE GRSL figures (strictly pure black #000000 + Times New Roman, no DEM in Col 1,
    no embedded tables inside figures):
-   - Fig5_attention_seasonal.png / .pdf:
-       * Top 2x3 ((a)-(f)): Full-season aggregated Winter (DJF, 108d) & Summer (JJA, 92d) on Patch10:
-         Col 1: Seasonal mean precipitation (mm/d, pure precipitation, no topography)
-         Col 2: Full-season mean 8x8 ViT patch-to-patch Attention Rollout (all 64 queries x all days)
-         Col 3: Full-season spatial error reduction Delta-MAE = MAE_CNN - MAE_GRU-ViT (m3/m3)
-       * Bottom 1x2 ((g)-(h)): Full 4-season quantitative evidence across all 383 withheld days:
-         (g) Pairwise patch-to-patch Attention Rollout weight vs. physical geodesic distance (km)
-             across all 4 seasons, with CNN-5x5 receptive field boundary & whole-window distance stats
-         (h) All-test-day 4-season Daily R & Daily RMSE distributions (Mean +/- SD) for CNN-5x5 vs.
-             GRU-ViT on both Patch10 (32x32) and the Full Loess Plateau Domain (130x170)
-   - FigS5_attention_supplementary.png / .pdf:
-       * Top 2x3 ((a)-(f)): Full-season aggregated Spring (MAM, 92d) & Autumn (SON, 91d) on Patch10
-       * Bottom 1x2 ((g)-(h)):
-         (g) Per-layer (Layers 1-12) mean Attention Distance (km) across all 4 seasons vs. CNN-5x5 RF
-         (h) Daily non-adjacent beyond-CNN-RF attention share (%) & Attention Distance distributions
-2. Supplementary Markdown tables & CSV/JSON files (for manuscript writing):
-   - SUPPLEMENTARY_TABLES.md
+   - Fig3_attention_seasonal.png / .pdf (main manuscript Fig. 3):
+       * Row 1 (1x4): DJF & JJA full-season mean Attention Rollout and CHIRPS precipitation on Patch10
+       * Row 2 (1x3): All-year spatial Delta-MAE, Attention Rollout weight vs. distance (9-km grid),
+         and seasonal daily R & RMSE for CNN-5x5 vs. GRU-ViT on Patch10
+   - attention_diagnostic_panels.png / .pdf (diagnostic companion panels):
+       * Row 1 (1x4): MAM & SON Attention Rollout, DJF & JJA spatial Delta-MAE on Patch10
+       * Row 2 (1x2): Per-layer (Layers 1-12) mean Attention Distance (km) vs. CNN-5x5 RF,
+         and daily beyond-CNN-RF (>=72 km) attention share boxplots
+2. Quantitative Markdown tables & CSV/JSON files:
+   - ATTENTION_QUANTITATIVE_TABLES.md
    - seasonal_metrics_last15.csv, seasonal_metrics_strict_test.csv
    - attention_distance_stats.csv, attention_distance_profile_by_bin.csv, per_layer_attention_distance.csv
    - attention_experiment_summary.json
@@ -37,7 +31,7 @@ import datetime
 import json
 import sys
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 
@@ -58,6 +52,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 
 from gru_vit_sm.config import load_config
 from gru_vit_sm.data.preprocessing import DataPreprocessor, prepare_data
+from gru_vit_sm.data.raster_io import generate_lon_lat_grids
 from gru_vit_sm.models.factory import build_model, load_model_weights
 
 # Patch10 exact grid coordinates (cross-validated against data/sm280patch10.tif)
@@ -165,38 +160,69 @@ def calc_daily_series(
 
 
 def cross_validate_patch10(
-    patch10_path: Path,
+    patch10_path: Optional[Path],
     smap_path: Path,
-    lon_path: Path,
-    lat_path: Path,
+    lon_path: Optional[Path],
+    lat_path: Optional[Path],
     start_date: str = "2017-01-01",
 ) -> Dict[str, object]:
-    with rasterio.open(patch10_path) as p_src, rasterio.open(smap_path) as s_src:
-        p10 = p_src.read(1).astype(np.float32)
-        col0 = int(round((p_src.transform.c - s_src.transform.c) / s_src.transform.a))
-        row0 = int(round((p_src.transform.f - s_src.transform.f) / s_src.transform.e))
-        row1 = row0 + p_src.height
-        col1 = col0 + p_src.width
-        assert (row0, row1, col0, col1) == (PATCH10_R0, PATCH10_R1, PATCH10_C0, PATCH10_C1)
-        tr = Transformer.from_crs(p_src.crs, "EPSG:4326", always_xy=True)
-        lon_min, lat_min = tr.transform(p_src.bounds.left, p_src.bounds.bottom)
-        lon_max, lat_max = tr.transform(p_src.bounds.right, p_src.bounds.top)
-        smap_band280 = s_src.read(280).astype(np.float32)[row0:row1, col0:col1]
-        max_abs_diff = float(np.nanmax(np.abs(smap_band280 - p10)))
-        mean_abs_diff = float(np.nanmean(np.abs(smap_band280 - p10)))
+    """Compute Patch10 ([32:64, 96:128]) geometry, cross-validating pixels if sm280patch10.tif exists."""
+    row0, row1, col0, col1 = PATCH10_R0, PATCH10_R1, PATCH10_C0, PATCH10_C1
+    has_patch10 = patch10_path is not None and patch10_path.exists()
 
-    with rasterio.open(lon_path) as s_lon, rasterio.open(lat_path) as s_lat:
-        lon_sub = s_lon.read(1)[PATCH10_R0:PATCH10_R1, PATCH10_C0:PATCH10_C1]
-        lat_sub = s_lat.read(1)[PATCH10_R0:PATCH10_R1, PATCH10_C0:PATCH10_C1]
+    with rasterio.open(smap_path) as s_src:
+        s_crs = s_src.crs
+        s_tr = s_src.transform
+        left = s_tr.c + col0 * s_tr.a
+        right = s_tr.c + col1 * s_tr.a
+        top = s_tr.f + row0 * s_tr.e
+        bottom = s_tr.f + row1 * s_tr.e
+
+        tr = Transformer.from_crs(s_crs, "EPSG:4326", always_xy=True)
+        lon_min, lat_min = tr.transform(left, bottom)
+        lon_max, lat_max = tr.transform(right, top)
+
+        mean_abs_diff: Optional[float] = None
+        max_abs_diff: Optional[float] = None
+        if has_patch10:
+            assert patch10_path is not None
+            with rasterio.open(patch10_path) as p_src:
+                p10 = p_src.read(1).astype(np.float32)
+                p_col0 = int(round((p_src.transform.c - s_tr.c) / s_tr.a))
+                p_row0 = int(round((p_src.transform.f - s_tr.f) / s_tr.e))
+                p_row1 = p_row0 + p_src.height
+                p_col1 = p_col0 + p_src.width
+                assert (p_row0, p_row1, p_col0, p_col1) == (row0, row1, col0, col1)
+                p_tr = Transformer.from_crs(p_src.crs, "EPSG:4326", always_xy=True)
+                lon_min, lat_min = p_tr.transform(p_src.bounds.left, p_src.bounds.bottom)
+                lon_max, lat_max = p_tr.transform(p_src.bounds.right, p_src.bounds.top)
+                smap_band280 = s_src.read(280).astype(np.float32)[row0:row1, col0:col1]
+                max_abs_diff = float(np.nanmax(np.abs(smap_band280 - p10)))
+                mean_abs_diff = float(np.nanmean(np.abs(smap_band280 - p10)))
+        else:
+            print(
+                f"  Info: optional cross-validation file not found ({patch10_path}); "
+                f"deriving Patch10 bounds directly from {smap_path.name} slice [{row0}:{row1}, {col0}:{col1}]."
+            )
+
+        if lon_path is not None and lat_path is not None and lon_path.exists() and lat_path.exists():
+            with rasterio.open(lon_path) as s_lon, rasterio.open(lat_path) as s_lat:
+                lon_sub = s_lon.read(1)[row0:row1, col0:col1]
+                lat_sub = s_lat.read(1)[row0:row1, col0:col1]
+        else:
+            lon_grid, lat_grid = generate_lon_lat_grids(s_src.height, s_src.width, s_tr, s_crs)
+            lon_sub = lon_grid[0, row0:row1, col0:col1]
+            lat_sub = lat_grid[0, row0:row1, col0:col1]
 
     dx_geo = float(haversine_km(lon_sub[16, 15], lat_sub[16, 15], lon_sub[16, 16], lat_sub[16, 16]))
     dy_geo = float(haversine_km(lon_sub[15, 16], lat_sub[15, 16], lon_sub[16, 16], lat_sub[16, 16]))
 
     base = datetime.date.fromisoformat(start_date)
     return {
-        "file": str(patch10_path),
-        "shape": [int(p10.shape[0]), int(p10.shape[1])],
-        "crs": "EPSG:3857",
+        "file": str(patch10_path) if has_patch10 else None,
+        "cross_validated_against_patch10_tif": has_patch10,
+        "shape": [row1 - row0, col1 - col0],
+        "crs": str(s_crs) if s_crs is not None else "EPSG:3857",
         "grid_rows": [row0, row1],
         "grid_cols": [col0, col1],
         "outer_bounds_wgs84": {
@@ -214,12 +240,53 @@ def cross_validate_patch10(
         "pixel_spacing_9km_grid_km": 9.0,
         "cnn_5x5_rf_9km_grid_km": {"half_width": 22.5, "full_width": 45.0},
         "geodesic_pixel_spacing_km": {"dx": round(dx_geo, 3), "dy": round(dy_geo, 3)},
-        "matched_smap_band_1based": 280,
-        "matched_smap_day_index_0based": 279,
-        "matched_date": str(base + datetime.timedelta(days=279)),
+        "matched_smap_band_1based": 280 if has_patch10 else None,
+        "matched_smap_day_index_0based": 279 if has_patch10 else None,
+        "matched_date": str(base + datetime.timedelta(days=279)) if has_patch10 else None,
         "pixel_mean_abs_diff": mean_abs_diff,
         "pixel_max_abs_diff": max_abs_diff,
         "aligned_with_stride16_sliding_window": (row0 % 16 == 0 and col0 % 16 == 0),
+    }
+
+
+def summarize_temporal_split(
+    cfg,
+    prepared,
+    hold_days: np.ndarray,
+    mask_last15: np.ndarray,
+    mask_strict_test: np.ndarray,
+) -> Dict[str, Dict[str, object]]:
+    """Derive exact split ratios, day counts, and date ranges dynamically from resolved config & indices."""
+    base = datetime.date.fromisoformat(cfg.data.start_date)
+    total_days = int(cfg.data.num_timesteps)
+
+    def _span(idxs: np.ndarray) -> Dict[str, object]:
+        arr = np.asarray(idxs, dtype=np.int64)
+        n_days = int(len(arr))
+        if n_days == 0:
+            return {"days": 0, "pct": 0.0, "start_date": None, "end_date": None}
+        d0 = base + datetime.timedelta(days=int(arr[0]))
+        d1 = base + datetime.timedelta(days=int(arr[-1]))
+        return {
+            "days": n_days,
+            "pct": round(n_days / total_days * 100.0, 2),
+            "start_date": str(d0),
+            "end_date": str(d1),
+        }
+
+    test_ratio_cfg = round(max(0.0, 1.0 - cfg.data.train_ratio - cfg.data.val_ratio), 6)
+    return {
+        "total_days": total_days,
+        "configured_ratios": {
+            "train": round(float(cfg.data.train_ratio), 6),
+            "val": round(float(cfg.data.val_ratio), 6),
+            "test": test_ratio_cfg,
+        },
+        "train": _span(prepared.train_indices),
+        "val": _span(prepared.val_indices),
+        "test": _span(prepared.test_indices),
+        "last15_eval": _span(hold_days[mask_last15]),
+        "strict_test_eval": _span(hold_days[mask_strict_test]),
     }
 
 
@@ -464,7 +531,7 @@ def _lookup(rows: List[Dict[str, object]], scope: str, season: str) -> Dict[str,
     raise KeyError(f"Missing row scope={scope}, season={season}")
 
 
-def render_fig5_seasonal(
+def render_fig3_seasonal(
     precip_15: np.ndarray,
     p2p_rollout_15: np.ndarray,
     cnn_p10_15: np.ndarray,
@@ -479,10 +546,10 @@ def render_fig5_seasonal(
     save_stem: Path,
 ) -> None:
     """
-    Compact 2-row double-column Fig. 5 (strictly uniform 18 pt Times New Roman #000000,
+    Compact 2-row double-column Fig. 3 (strictly uniform 18 pt Times New Roman #000000,
     no topography, no embedded tables, no in-map corner text boxes, 9 km unit pixel spacing):
       - Row 1 (1x4): (a) DJF Attn (108 d), (b) JJA Attn (92 d),
-                     (c) DJF Precip (108 d, 0-1 mm/d), (d) JJA Precip (92 d, 0-3 mm/d)
+                     (c) DJF Precip (108 d, 0-0.5 mm/d), (d) JJA Precip (92 d, 0-3 mm/d)
       - Row 2 (1x3): (e) All-Year Spatial ΔMAE (383 d),
                      (f) Attention Weight vs. Distance on 9-km Grid (all 4 seasons, 383 d),
                      (g) Patch10 Seasonal Daily R & RMSE (merged dual-axis, CNN-5x5 vs. GRU-ViT, 383 d)
@@ -772,10 +839,10 @@ def render_fig5_seasonal(
     fig.savefig(png_path, dpi=600, bbox_inches="tight", pad_inches=0.08)
     fig.savefig(pdf_path, dpi=600, bbox_inches="tight", pad_inches=0.08)
     plt.close(fig)
-    print(f"Saved Fig. 5 -> {png_path} & {pdf_path}")
+    print(f"Saved Fig. 3 -> {png_path} & {pdf_path}")
 
 
-def render_figs5_supplementary(
+def render_attention_diagnostics(
     precip_15: np.ndarray,
     p2p_rollout_15: np.ndarray,
     layer_dist_km: np.ndarray,
@@ -790,7 +857,7 @@ def render_figs5_supplementary(
     save_stem: Path,
 ) -> None:
     """
-    Compact 2-row Supplementary Fig. S5 (uniform 18 pt Times New Roman #000000, 9 km unit grid,
+    Compact 2-row attention diagnostic figure (uniform 18 pt Times New Roman #000000, 9 km unit grid,
     zero in-map corner text boxes):
       - Row 1 (1x4): (a) MAM Attention Rollout (92 d), (b) SON Attention Rollout (91 d),
                      (c) DJF Spatial ΔMAE (108 d), (d) JJA Spatial ΔMAE (92 d)
@@ -967,44 +1034,67 @@ def render_figs5_supplementary(
     fig.savefig(png_path, dpi=600, bbox_inches="tight", pad_inches=0.08)
     fig.savefig(pdf_path, dpi=600, bbox_inches="tight", pad_inches=0.08)
     plt.close(fig)
-    print(f"Saved Fig. S5 -> {png_path} & {pdf_path}")
+    print(f"Saved attention diagnostic panels -> {png_path} & {pdf_path}")
 
 
-def write_supplementary_tables_md(
+def write_attention_tables_md(
     out_path: Path,
     p10_cv: Dict[str, object],
+    temporal_split: Dict[str, Dict[str, object]],
+    exp_dir_label: str,
+    cnn_dir_label: str,
     attn_stats_rows: List[Dict[str, object]],
     per_layer_rows: List[Dict[str, object]],
     dist_bins_info: List[Dict[str, object]],
     rows_last15: List[Dict[str, object]],
-    rows_strict10: List[Dict[str, object]],
+    rows_strict_test: List[Dict[str, object]],
 ) -> None:
-    """Write comprehensive Markdown tables as supplementary material for manuscript drafting."""
+    """Write comprehensive quantitative Markdown tables derived dynamically from the loaded checkpoint split."""
+    tr_s = temporal_split["train"]
+    va_s = temporal_split["val"]
+    te_s = temporal_split["test"]
+    l15_s = temporal_split["last15_eval"]
+    st_s = temporal_split["strict_test_eval"]
+    cfg_r = temporal_split["configured_ratios"]
+    cv_line = (
+        f"| Pixel-Wise Verification Diff | `mean_abs_diff = {p10_cv['pixel_mean_abs_diff']}`, "
+        f"`max_abs_diff = {p10_cv['pixel_max_abs_diff']}` |"
+        if p10_cv["cross_validated_against_patch10_tif"]
+        else "| Pixel-Wise Verification Diff | Skipped (derived directly from SMAP GeoTIFF transform/CRS) |"
+    )
+    band_line = (
+        f"| Matched SMAP Band / Date | Band `{p10_cv['matched_smap_band_1based']}` "
+        f"(0-based `{p10_cv['matched_smap_day_index_0based']}`, `{p10_cv['matched_date']}`) |"
+        if p10_cv["cross_validated_against_patch10_tif"]
+        else "| Matched SMAP Band / Date | N/A (optional `sm280patch10.tif` not supplied) |"
+    )
+    ref_file = p10_cv["file"] if p10_cv["file"] else "Derived from SMAP_SM_1723_9km.tif"
+
     lines: List[str] = [
-        "# Supplementary Quantitative Tables: Full-Season Attention & Accuracy Comparison (Zero Cherry-Picking)",
+        "# Quantitative Diagnostic Tables: Full-Season Attention & Accuracy Comparison (Zero Cherry-Picking)",
         "",
-        "- **Evaluated Models**: `GRU-ViT (Exp2)` (`outputs/exp2_doy_reg/checkpoints/best_model.pth`) vs. strict 5×5 receptive-field `CNN-5×5` (`outputs/cnn_5x5/checkpoints/best_model.pth`), both trained on identical 11-channel pure-covariate inputs (zero SM input leakage).",
-        "- **Temporal Split Transparency**: Model training used `2017-01-01` to `2022-08-06` (first 80%, 2044 days); validation (early-stopping only) `2022-08-07` to `2023-04-18` (10%, 255 days); strict untouched test `2023-04-19` to `2023-12-31` (10%, 257 days). Full-season aggregation below evaluates **100% of all 383 days** in the withheld last-15% period (`2022-12-14` to `2023-12-31`, 4 complete seasons, zero training overlap) and also provides the strict 10% test-split breakdown (Table S4).",
+        f"- **Evaluated Models**: `GRU-ViT` (`{exp_dir_label}/checkpoints/best_model.pth`) vs. strict 5×5 receptive-field `CNN-5×5` (`{cnn_dir_label}/checkpoints/best_model.pth`), both trained on identical 11-channel pure-covariate inputs (zero SM input leakage).",
+        f"- **Temporal Split (loaded from checkpoint `resolved_config.json`)**: configured ratios `{cfg_r['train']*100:.0f}% / {cfg_r['val']*100:.0f}% / {cfg_r['test']*100:.0f}%` — Train `{tr_s['start_date']}` to `{tr_s['end_date']}` ({tr_s['days']} days, {tr_s['pct']:.1f}%); Validation (early-stopping only) `{va_s['start_date']}` to `{va_s['end_date']}` ({va_s['days']} days, {va_s['pct']:.1f}%); Test `{te_s['start_date']}` to `{te_s['end_date']}` ({te_s['days']} days, {te_s['pct']:.1f}%). Full-season aggregation below evaluates **100% of all {l15_s['days']} days** in the withheld last-15% period (`{l15_s['start_date']}` to `{l15_s['end_date']}`, 4 complete seasons, zero training overlap) and also reports the checkpoint test split breakdown (Table A4, `{st_s['start_date']}` to `{st_s['end_date']}`, {st_s['days']} days).",
         "",
         "---",
         "",
-        "## Table S1. Geometric and Pixel-Level Cross-Validation of `data/sm280patch10.tif`",
+        "## Table A1. Geometric Metadata and Optional Cross-Validation of Patch10",
         "",
         "| Verification Item | Value |",
         "| :--- | :--- |",
-        f"| Reference File | `{p10_cv['file']}` |",
+        f"| Reference File | `{ref_file}` |",
         f"| CRS & Shape | `{p10_cv['crs']}`, `{p10_cv['shape'][0]} × {p10_cv['shape'][1]}` |",
         f"| Exact Grid Slice in `SMAP_SM_1723_9km.tif` | `row [{p10_cv['grid_rows'][0]}:{p10_cv['grid_rows'][1]}], col [{p10_cv['grid_cols'][0]}:{p10_cv['grid_cols'][1]}]` |",
         f"| Outer Bounds (WGS84) | `{p10_cv['outer_bounds_wgs84']['lon_min']:.4f}°E–{p10_cv['outer_bounds_wgs84']['lon_max']:.4f}°E`, `{p10_cv['outer_bounds_wgs84']['lat_min']:.4f}°N–{p10_cv['outer_bounds_wgs84']['lat_max']:.4f}°N` |",
         f"| Pixel-Center Extent (WGS84) | `{p10_cv['pixel_center_wgs84']['lon_min']:.4f}°E–{p10_cv['pixel_center_wgs84']['lon_max']:.4f}°E`, `{p10_cv['pixel_center_wgs84']['lat_min']:.4f}°N–{p10_cv['pixel_center_wgs84']['lat_max']:.4f}°N` |",
         f"| Grid Resolution & CNN 5×5 RF | `9.0 km × 9.0 km` per pixel (CNN 5×5 RF: half-width `22.5 km`, full width `45.0 km`; non-adjacent patches `≥72.0 km`) |",
-        f"| Matched SMAP Band / Date | Band `{p10_cv['matched_smap_band_1based']}` (0-based `{p10_cv['matched_smap_day_index_0based']}`, `{p10_cv['matched_date']}`) |",
-        f"| Pixel-Wise Verification Diff | `mean_abs_diff = {p10_cv['pixel_mean_abs_diff']}`, `max_abs_diff = {p10_cv['pixel_max_abs_diff']}` |",
+        band_line,
+        cv_line,
         f"| Native Alignment with `stride=16` ViT Window | `{p10_cv['aligned_with_stride16_sliding_window']}` |",
         "",
         "---",
         "",
-        "## Table S2. Whole-Window (All 64 Query Patches × All 383 Days) ViT Attention Rollout Statistics (9-km Grid)",
+        f"## Table A2. Whole-Window (All 64 Query Patches × All {l15_s['days']} Days) ViT Attention Rollout Statistics (9-km Grid)",
         "",
         "| Season | Days | Mean Precip (mm/d) | Beyond-CNN-RF Share (≥72 km, %) | Non-Self Share (%) | Mean Attn Dist (9-km Grid, km) | Peak Rollout Weight (r,c) | Inter-Day SD | r(Mean Attn, Mean P) |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",
@@ -1025,7 +1115,7 @@ def write_supplementary_tables_md(
             "",
             "---",
             "",
-            "## Table S3. Full-Season Quantitative Comparison on Withheld Last 15% (`2022-12-14` to `2023-12-31`, 383 Days)",
+            f"## Table A3. Full-Season Quantitative Comparison on Withheld Last 15% (`{l15_s['start_date']}` to `{l15_s['end_date']}`, {l15_s['days']} Days)",
             "",
             "| Scope | Season (Days) | Pooled CNN R / RMSE | Pooled GRU-ViT R / RMSE (ubRMSE) | RMSE Change | Daily CNN R (Mean±SD) | Daily GRU-ViT R (Mean±SD) | Daily R Win | Daily CNN RMSE (Mean±SD) | Daily GRU-ViT RMSE (Mean±SD) | Daily RMSE Win | Pixel ΔMAE > 0 |",
             "| :--- | :--- | :---: | :---: | ---: | :---: | :---: | ---: | :---: | :---: | ---: | ---: |",
@@ -1051,13 +1141,13 @@ def write_supplementary_tables_md(
             "",
             "---",
             "",
-            "## Table S4. Companion Four-Season Comparison on Strict 10% Untouched Test Split (`2023-04-19` to `2023-12-31`, 257 Days)",
+            f"## Table A4. Companion Four-Season Comparison on Checkpoint Test Split (`{st_s['start_date']}` to `{st_s['end_date']}`, {st_s['days']} Days)",
             "",
             "| Scope | Season (Days) | Pooled CNN R / RMSE | Pooled GRU-ViT R / RMSE (ubRMSE) | RMSE Change | Daily R Win | Daily RMSE Win | Pixel ΔMAE > 0 |",
             "| :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: |",
         ]
     )
-    for r in rows_strict10:
+    for r in rows_strict_test:
         lines.append(
             f"| {r['scope']} | {r['season']} ({r['days']}d) | "
             f"{r['pooled_cnn_R']:.3f} / {r['pooled_cnn_RMSE']:.4f} | "
@@ -1073,7 +1163,7 @@ def write_supplementary_tables_md(
             "",
             "---",
             "",
-            "## Table S5. Pairwise Attention Rollout Weight by Distance Bin (9-km Grid, All 383 Days, vs. Uniform `0.01563`)",
+            f"## Table A5. Pairwise Attention Rollout Weight by Distance Bin (9-km Grid, All {l15_s['days']} Days, vs. Uniform `0.01563`)",
             "",
             "| Distance Bin (km) | Bin Center (km) | Patch Pairs | DJF Mean ± SD | MAM Mean ± SD | JJA Mean ± SD | SON Mean ± SD |",
             "| :--- | ---: | ---: | :---: | :---: | :---: | :---: |",
@@ -1093,7 +1183,7 @@ def write_supplementary_tables_md(
             "",
             "---",
             "",
-            "## Table S6. Per-Layer ViT Attention Distance (Layers 1–12, 9-km Grid, All 383 Days, All 64 Query Patches)",
+            f"## Table A6. Per-Layer ViT Attention Distance (Layers 1–12, 9-km Grid, All {l15_s['days']} Days, All 64 Query Patches)",
             "",
             "| Encoder Layer | Mean Attn Dist (9-km Grid, km) | Beyond-CNN-RF Share (≥72 km, %) |",
             "| :---: | :---: | :---: |",
@@ -1106,11 +1196,43 @@ def write_supplementary_tables_md(
         )
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"Saved supplementary tables -> {out_path}")
+    print(f"Saved attention quantitative tables -> {out_path}")
+
+
+def _check_required_artifacts(exp_dir: Path, cnn_dir: Path) -> None:
+    required = [
+        exp_dir / "checkpoints" / "resolved_config.json",
+        exp_dir / "checkpoints" / "preprocessor.pkl",
+        exp_dir / "checkpoints" / "best_model.pth",
+        exp_dir / "predictions" / "Prediction_Validation_SM.tif",
+        exp_dir / "predictions" / "Prediction_Test_SM.tif",
+        cnn_dir / "predictions" / "Prediction_Validation_SM.tif",
+        cnn_dir / "predictions" / "Prediction_Test_SM.tif",
+    ]
+    missing = [p for p in required if not p.exists()]
+    if missing:
+        missing_list = "\n  - ".join(str(p) for p in missing)
+        raise FileNotFoundError(
+            "Missing required model checkpoint or prediction GeoTIFF files:\n"
+            f"  - {missing_list}\n"
+            "Please generate them first:\n"
+            "  python scripts/train.py --config configs/exp2_doy_reg.yaml\n"
+            "  python scripts/predict.py --config configs/exp2_doy_reg.yaml --splits val test --skip-specific-dates\n"
+            "  python scripts/train.py --config configs/cnn_5x5.yaml\n"
+            "  python scripts/predict.py --config configs/cnn_5x5.yaml --splits val test --skip-specific-dates"
+        )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run 100% full-season aggregated ViT attention comparison experiment.")
+    parser = argparse.ArgumentParser(description="Run 100% full-season aggregated ViT attention comparison experiment (Fig. 3).")
+    parser.add_argument("--exp-dir", type=str, default="outputs/exp2_doy_reg", help="GRU-ViT output directory containing checkpoints/ and predictions/.")
+    parser.add_argument("--cnn-dir", type=str, default="outputs/cnn_5x5", help="CNN-5x5 output directory containing predictions/.")
+    parser.add_argument(
+        "--patch10-tif",
+        type=str,
+        default="data/sm280patch10.tif",
+        help="Optional GeoTIFF for pixel-level Patch10 cross-validation (skipped if absent).",
+    )
     parser.add_argument("--output-dir", type=str, default="outputs/attention_experiment")
     parser.add_argument(
         "--use-cache",
@@ -1127,7 +1249,7 @@ def main() -> None:
         print(f"Fast re-rendering from cache: {cache_npz}")
         c = np.load(cache_npz, allow_pickle=True)
         meta = json.loads(summary_json.read_text(encoding="utf-8"))
-        render_fig5_seasonal(
+        render_fig3_seasonal(
             precip_15=c["precip_15"],
             p2p_rollout_15=c["p2p_15"],
             cnn_p10_15=c["cnn_p10_15"],
@@ -1139,9 +1261,9 @@ def main() -> None:
             bounds_wgs84=meta["patch10_cross_validation"]["outer_bounds_wgs84"],
             seasonal_rows_15=meta["seasonal_metrics_last15"],
             dist_bins_info=meta["attention_distance_profile_by_bin"],
-            save_stem=out_dir / "Fig5_attention_seasonal",
+            save_stem=out_dir / "Fig3_attention_seasonal",
         )
-        render_figs5_supplementary(
+        render_attention_diagnostics(
             precip_15=c["precip_15"],
             p2p_rollout_15=c["p2p_15"],
             layer_dist_km=c["layer_dist_9km"],
@@ -1153,67 +1275,63 @@ def main() -> None:
             mask_non_adj=c["mask_non_adj"],
             bounds_wgs84=meta["patch10_cross_validation"]["outer_bounds_wgs84"],
             seasonal_rows_15=meta["seasonal_metrics_last15"],
-            save_stem=out_dir / "FigS5_attention_supplementary",
+            save_stem=out_dir / "attention_diagnostic_panels",
         )
         return
 
-    # Clean up obsolete single-day figure artifacts from earlier iteration if present
-    for old_name in [
-        "Fig5_attention_comparison.png",
-        "Fig5_attention_comparison.pdf",
-        "Fig5_attention_comparison_strict10.png",
-        "Fig5_attention_comparison_strict10.pdf",
-        "FigS5_attention_transition_seasons.png",
-        "FigS5_attention_transition_seasons.pdf",
-    ]:
-        old_p = out_dir / old_name
-        if old_p.exists():
-            old_p.unlink()
+    exp_dir = Path(args.exp_dir) if Path(args.exp_dir).is_absolute() else (PROJECT_ROOT / args.exp_dir)
+    cnn_dir = Path(args.cnn_dir) if Path(args.cnn_dir).is_absolute() else (PROJECT_ROOT / args.cnn_dir)
+    patch10_tif = Path(args.patch10_tif) if Path(args.patch10_tif).is_absolute() else (PROJECT_ROOT / args.patch10_tif)
+    _check_required_artifacts(exp_dir, cnn_dir)
 
-    # 1. Cross-validate Patch10 GeoTIFF
-    print("\n[1/6] Cross-validating data/sm280patch10.tif...")
+    # 1. Patch10 geometry and optional pixel-level cross-validation
+    print("\n[1/6] Resolving Patch10 geometry (with optional sm280patch10.tif cross-validation)...")
     p10_cv = cross_validate_patch10(
-        patch10_path=PROJECT_ROOT / "data" / "sm280patch10.tif",
+        patch10_path=patch10_tif,
         smap_path=PROJECT_ROOT / "data" / "SMAP_SM_1723_9km.tif",
         lon_path=PROJECT_ROOT / "data" / "lon.tif",
         lat_path=PROJECT_ROOT / "data" / "lat.tif",
     )
 
-    # 2. Load Exp2 GRU-ViT model and prepared data
-    print("\n[2/6] Loading Exp2 GRU-ViT model and full raster dataset...")
-    cfg = load_config(PROJECT_ROOT / "outputs" / "exp2_doy_reg" / "checkpoints" / "resolved_config.json")
+    # 2. Load GRU-ViT model and prepared data
+    print("\n[2/6] Loading GRU-ViT model and full raster dataset...")
+    cfg = load_config(exp_dir / "checkpoints" / "resolved_config.json")
     cfg.data.data_dir = str(PROJECT_ROOT / cfg.data.data_dir)
-    preprocessor = DataPreprocessor.load(
-        PROJECT_ROOT / "outputs" / "exp2_doy_reg" / "checkpoints" / "preprocessor.pkl"
-    )
+    if abs(cfg.data.train_ratio - 0.7) > 1e-6 or abs(cfg.data.val_ratio - 0.15) > 1e-6:
+        test_ratio = max(0.0, 1.0 - cfg.data.train_ratio - cfg.data.val_ratio)
+        print(
+            f"  WARNING: Checkpoint resolved_config.json uses split "
+            f"{cfg.data.train_ratio:.2f}/{cfg.data.val_ratio:.2f}/{test_ratio:.2f}, "
+            f"which differs from current configs/*.yaml default 0.70/0.15/0.15. "
+            f"Tables will accurately report the checkpoint's recorded split."
+        )
+    preprocessor = DataPreprocessor.load(exp_dir / "checkpoints" / "preprocessor.pkl")
     prepared = prepare_data(cfg, preprocessor=preprocessor)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_model(cfg, device)
-    load_model_weights(model, PROJECT_ROOT / "outputs" / "exp2_doy_reg" / "checkpoints" / "best_model.pth", device)
+    load_model_weights(model, exp_dir / "checkpoints" / "best_model.pth", device)
 
-    # 3. Load SMAP, Precip, Lon/Lat, and official Val+Test predictions for CNN-5x5 and GRU-ViT
+    # 3. Load SMAP, Precip, and official Val+Test predictions for CNN-5x5 and GRU-ViT
     print("\n[3/6] Computing full-season accuracy statistics (Zero Cherry-Picking)...")
     smap_full = prepared.sm_target_raw[:, 0, :, :]
     with rasterio.open(PROJECT_ROOT / "data" / "CHIRPS_Precip_1723_9km.tif") as src:
         precip_p10_all = src.read()[:, PATCH10_R0:PATCH10_R1, PATCH10_C0:PATCH10_C1].astype(np.float32)
-    with rasterio.open(PROJECT_ROOT / "data" / "lon.tif") as s_lon, rasterio.open(PROJECT_ROOT / "data" / "lat.tif") as s_lat:
-        lon_p10 = s_lon.read(1)[PATCH10_R0:PATCH10_R1, PATCH10_C0:PATCH10_C1]
-        lat_p10 = s_lat.read(1)[PATCH10_R0:PATCH10_R1, PATCH10_C0:PATCH10_C1]
 
-    vit_hold, hold_days = load_heldout_predictions(PROJECT_ROOT / "outputs" / "exp2_doy_reg" / "predictions")
-    cnn_hold, cnn_days = load_heldout_predictions(PROJECT_ROOT / "outputs" / "cnn_5x5" / "predictions")
+    vit_hold, hold_days = load_heldout_predictions(exp_dir / "predictions")
+    cnn_hold, cnn_days = load_heldout_predictions(cnn_dir / "predictions")
     assert np.array_equal(hold_days, cnn_days)
     smap_hold = smap_full[hold_days]
 
-    last15_start = cfg.data.num_timesteps - int(round(cfg.data.num_timesteps * 0.15))  # 2173 (2022-12-14)
-    strict10_start = int(prepared.test_indices[0])  # 2299 (2023-04-19)
+    last15_start = cfg.data.num_timesteps - int(round(cfg.data.num_timesteps * 0.15))
+    strict_test_start = int(prepared.test_indices[0])
     mask_last15 = hold_days >= last15_start
-    mask_strict10 = hold_days >= strict10_start
+    mask_strict_test = hold_days >= strict_test_start
+    temporal_split = summarize_temporal_split(cfg, prepared, hold_days, mask_last15, mask_strict_test)
 
     rows_last15, _ = build_seasonal_metrics_rows(cnn_hold, vit_hold, smap_hold, hold_days, mask_last15, cfg.data.start_date)
-    rows_strict10, _ = build_seasonal_metrics_rows(cnn_hold, vit_hold, smap_hold, hold_days, mask_strict10, cfg.data.start_date)
+    rows_strict_test, _ = build_seasonal_metrics_rows(cnn_hold, vit_hold, smap_hold, hold_days, mask_strict_test, cfg.data.start_date)
     save_csv(rows_last15, out_dir / "seasonal_metrics_last15.csv")
-    save_csv(rows_strict10, out_dir / "seasonal_metrics_strict_test.csv")
+    save_csv(rows_strict_test, out_dir / "seasonal_metrics_strict_test.csv")
 
     # 4. Build patch-pair distance geometry (exact 9-km grid spacing) & extract real Attention Rollout on ALL 383 days
     print("\n[4/6] Extracting real 12-layer Attention Rollout & per-layer distances (9-km grid) on ALL 383 days...")
@@ -1341,9 +1459,9 @@ def main() -> None:
         mask_non_adj=mask_non_adj,
     )
 
-    # 6. Render publication-grade Fig. 5, Fig. S5, and Supplementary Tables Markdown
-    print("\n[6/6] Rendering publication-grade Fig. 5, Fig. S5, and Supplementary Tables...")
-    render_fig5_seasonal(
+    # 6. Render publication-grade Fig. 3, diagnostic panels, and quantitative tables Markdown
+    print("\n[6/6] Rendering publication-grade Fig. 3, diagnostic panels, and quantitative tables...")
+    render_fig3_seasonal(
         precip_15=precip_15,
         p2p_rollout_15=p2p_15,
         cnn_p10_15=cnn_p10_15,
@@ -1355,10 +1473,10 @@ def main() -> None:
         bounds_wgs84=p10_cv["outer_bounds_wgs84"],
         seasonal_rows_15=rows_last15,
         dist_bins_info=dist_bins_info,
-        save_stem=out_dir / "Fig5_attention_seasonal",
+        save_stem=out_dir / "Fig3_attention_seasonal",
     )
 
-    render_figs5_supplementary(
+    render_attention_diagnostics(
         precip_15=precip_15,
         p2p_rollout_15=p2p_15,
         layer_dist_km=layer_dist_9km,
@@ -1370,28 +1488,32 @@ def main() -> None:
         mask_non_adj=mask_non_adj,
         bounds_wgs84=p10_cv["outer_bounds_wgs84"],
         seasonal_rows_15=rows_last15,
-        save_stem=out_dir / "FigS5_attention_supplementary",
+        save_stem=out_dir / "attention_diagnostic_panels",
     )
 
-    write_supplementary_tables_md(
-        out_path=out_dir / "SUPPLEMENTARY_TABLES.md",
+    write_attention_tables_md(
+        out_path=out_dir / "ATTENTION_QUANTITATIVE_TABLES.md",
         p10_cv=p10_cv,
+        temporal_split=temporal_split,
+        exp_dir_label=args.exp_dir,
+        cnn_dir_label=args.cnn_dir,
         attn_stats_rows=attn_stats_rows,
         per_layer_rows=per_layer_rows,
         dist_bins_info=dist_bins_info,
         rows_last15=rows_last15,
-        rows_strict10=rows_strict10,
+        rows_strict_test=rows_strict_test,
     )
 
     summary = {
-        "experiment_design": "100% full-season aggregation across all 383 withheld days (zero cherry-picked days, zero cherry-picked query patches)",
+        "experiment_design": f"100% full-season aggregation across all {len(days_15)} withheld days (zero cherry-picked days, zero cherry-picked query patches)",
+        "temporal_split": temporal_split,
         "patch10_cross_validation": p10_cv,
         "softmax_rowsum_verification": attn_out["softmax_rowsum_minmax"].tolist(),
         "attention_distance_stats": attn_stats_rows,
         "attention_distance_profile_by_bin": dist_bins_info,
         "per_layer_attention_distance": per_layer_rows,
         "seasonal_metrics_last15": rows_last15,
-        "seasonal_metrics_strict_test": rows_strict10,
+        "seasonal_metrics_strict_test": rows_strict_test,
     }
     (out_dir / "attention_experiment_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"

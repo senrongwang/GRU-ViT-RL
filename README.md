@@ -1,157 +1,217 @@
-# GRU-ViT 土壤湿度时空模拟项目
+# GRU-ViT-RL: Spatiotemporal Soil Moisture Modeling and Residual Learning Framework
 
-本项目由原始 Notebook `GRU_VIT_SM_SMAP（1209）.ipynb` 重构升级为模块化 Python 工程，采用 **两级空间滑窗 + Vision Transformer (ViT) + GRU + MLP Spatial Decoder** 架构对 SMAP 9km 土壤湿度进行无泄漏时空模拟，并支持整段 GeoTIFF 导出、逐日空间精度分析与指定日期预测可视化。
+[English](README.md) | [中文](README_CN.md)
 
-## 核心架构与数据流
+A modular two-stage Python framework for daily 9-km soil moisture modeling over the Loess Plateau (2017–2023) without target soil moisture input leakage:
 
-1. **纯协变量输入（默认 `doy_sincos` 11 通道，不包含目标 SM）**：
+- **Stage 1 — Spatiotemporal Covariate Modeling & Attention Diagnostics**: Two-level sliding-window **GRU-ViT** (`ViT-GRU`) alongside matched pure-covariate baselines (**CNN-5×5**, standalone **GRU**, standalone **ViT**), full-domain overlapping-window GeoTIFF inference, daily spatial accuracy evaluation, and full-season Patch10 Attention Rollout analysis (**Fig. 3**).
+- **Stage 2 — Coordinate-Free Residual Learning (`GRU-ViT-RL` / `SMAP-RL`) & Applicability Diagnostics**: Nested Bayesian hyperparameter optimization (RF + GB + XGBoost equal-weight ensemble) with leak-free 7-fold Leave-One-Station-Out (LOSO), 3-fold Leave-One-Year-Out (LOYO), forward temporal validation (`2021–2022 → 2023`), external 10-cm cross-network transfer (`MAQU` & `SONTE-China`), MSE energy decomposition ($\mathrm{MSE} = \mathrm{Bias}^2 + \mathrm{ubRMSE}^2$), and Loess Plateau feature-envelope extrapolation (MESS) + weighted Dissimilarity Index / Area of Applicability (`DI/AOA`) diagnostics.
+
+---
+
+## Key Design Principles
+
+1. **Zero Target Leakage in Covariate Inputs (11 channels by default, `doy_sincos`)**:
    `[PET, NDVI, Landcover, DEM, Slope, Aspect, Precip, Longitude, Latitude, DOY_Sin, DOY_Cos]`
-   （若设 `time_encoding_mode: "linear"`，则使用早期基线的 10 通道单调 `TimeEncoding`；`SMAP_SM_1723_9km.tif` 仅作为目标标签，框架内含防泄漏硬校验。）
-2. **统一时间划分（无泄漏）**：
-   所有配置与默认 `DataConfig` 统一采用 **`Train 0.7 / Val 0.15 / Test 0.15`**（`2556` 天对应 **Train 1789 / Val 383 / Test 384 天**），缺失值均值与归一化器仅在训练集上拟合。
-3. **主模型两级空间架构（ViT-GRU）**：
-   - **第一级（滑窗裁剪子窗口）**：将原始栅格 `(130, 170)` 填充至 `(PADDED_H, PADDED_W)`（默认 `crop_size=32, stride=16` 时为 `(144, 176)`；若 `stride=32` 无重叠时为 `(160, 192)`），按 `32 × 32` 滑窗与 `seq_len` 裁出 `(seq_len, C, 32, 32)` 输入与同位置单日目标 `(1, 32, 32)`；
-   - **第二级（ViT Patch 编码 + GRU 时序建模）**：ViT 在子窗口内按 `4 × 4` patch 切分（`8 × 8 = 64` patches），以 CLS token 聚合空间特征，经 GRU 时序建模与 MLP 解码输出 `(1, 32, 32)`；全图推理自动**重叠平均拼接**并裁切回 `(130, 170)`。
+   (Setting `time_encoding_mode: "linear"` selects the 10-channel monotonic `TimeEncoding` baseline. `SMAP_SM_1723_9km.tif` is used strictly as the prediction target and enforced by hard validation checks in `src/gru_vit_sm/config.py`.)
+2. **Unified Chronological Split in Repository Configs**:
+   All Stage-1 YAML configs and `DataConfig` defaults use **`Train 70% / Val 15% / Test 15%`** (for 2,556 days: **1,789 / 383 / 384 days**).
+   *Note:* Pre-existing trained checkpoints generated prior to the unified split update record their exact training split inside `checkpoints/resolved_config.json`; `scripts/run_attention_experiment.py` dynamically reads and reports whatever split is stored in the loaded checkpoint's `resolved_config.json` and emits a warning if it differs from `0.70 / 0.15 / 0.15`.
+3. **Missing-Value Imputation & Padding-Safe Standardization**:
+   - Upstream offline temporal gap-filling (e.g., 10-day trailing mean) may be applied before exporting the GeoTIFF stacks.
+   - Inside this pipeline, `DataPreprocessor` handles any remaining covariate `NaN`/`Inf` values strictly using **training-set per-channel global means** (never touching validation/test data). Target SM `NaN`s are never imputed and are masked out in both loss computation and evaluation metrics.
+   - `StandardScaler` is fitted and applied **exclusively on original unpadded pixels** `(orig_img_h, orig_img_w)`. Spatial padding to `(padded_h, padded_w)` is applied *after* standardization with `0.0` (the standardized neutral mean), preventing border padding zeros from skewing channel means or variances.
+4. **Two-Level Spatial Sliding-Window Architecture (`ViT-GRU` and standalone `ViT`)**:
+   - Original rasters `(130, 170)` are padded to `(144, 176)` and sliced into `32 × 32` sub-windows with `stride=16` (50% overlap; full-frame prediction averages overlapping windows and crops back to `(130, 170)`).
+   - Inside `ViT-GRU`, each `32 × 32` window is partitioned into `4 × 4` patches (`8 × 8 = 64` patches), aggregated via CLS token through a 12-layer ViT encoder, modeled temporally by a 2-layer GRU, and decoded to `(1, 32, 32)`.
 
-### 模型与配置一览
+---
 
-| 模型 | 配置文件 | 空间模式与尺寸 | 时间映射（`sl` / `horizon`） | 核心结构超参 | 参数量 | 输出目录 |
-| :--- | :--- | :--- | :--- | :--- | ---: | :--- |
-| **ViT-GRU**（默认 / Exp2） | `configs/default.yaml`、`configs/exp2_doy_reg.yaml` | 滑窗 `32×32` (`stride=16`)，填充 `(144, 176)` | `[t-4..t] → t`（`5` / `0`） | `patch=4, dim=384, depth=12, heads=6, mlp=512, gru=256×2, dropout=0.2` | `13,470,176` | `outputs/`、`outputs/exp2_doy_reg/` |
-| **CNN-5×5** | `configs/cnn_5x5.yaml` | 全幅 `(130, 170)` | `t → t`（`1` / `0`） | 严格 `5×5` 感受野，通道 `[64, 128, 256, 512]`，`replicate` 填充 | `246,337` | `outputs/cnn_5x5/` |
-| **GRU**（独立像元级） | `configs/gru.yaml` | 全幅 `(130, 170)`（逐像元独立建模） | `[t-9..t] → t`（`10` / `0`） | `hidden=64, layers=2, dropout=0.2, lr=1e-3, bs=2 (44,200 像元序列/批), AMP=off` | `39,809` | `outputs/gru/` |
-| **ViT**（独立空间） | `configs/vit.yaml` | 全幅按 `patch=8` 填充至 `(136, 176)` | `t → t`（`1` / `0`） | `patch=8 (17×22=374 patches), dim=32, heads=4, depth=2, mlp=256, dropout=0.1` + 3 级 `PixelShuffle(2)` | `89,537` | `outputs/vit/` |
+## Stage-1 Models & Training Hyperparameters
 
-> 注：以上模型均严格不含目标 SM 输入，统一使用 `0.7 / 0.15 / 0.15` 时间划分。独立 GRU 与 ViT 抽离自 `Untitled0.ipynb`，如欲复现原 Notebook 的次日预测任务，将对应 YAML 中 `model.prediction_horizon` 设为 `1` 即可。
+All four Stage-1 models share identical 11-channel pure-covariate inputs, `70% / 15% / 15%` chronological split, `MinMaxScaler` target scaling, cosine warmup learning-rate schedule (`warmup_epochs=3`, `min_lr=1e-6`), and gradient clipping (`1.0`).
 
-## 项目结构
+| Model | Config | Spatial Mode & Size | Temporal Mapping (`seq_len` / `horizon`) | Architecture Hyperparameters | Trainable Params | Optimizer / Training Hyperparameters | Output Dir |
+| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |
+| **ViT-GRU** (default / Exp2) | `configs/default.yaml`, `configs/exp2_doy_reg.yaml` | `sliding_window` `32×32` (`stride=16`), padded `(144, 176)` | `[t-4..t] → t` (`5` / `0`) | `patch=4` (`8×8=64`), `dim=384`, `depth=12`, `heads=6`, `mlp=512`, `gru=256×2`, `dropout=0.2` | `13,470,176` | `lr=3e-4`, `bs=512`, `wd=0.05`, `epochs=50`, `patience=10`, `AMP=bf16` | `outputs/`, `outputs/exp2_doy_reg/` |
+| **CNN-5×5** | `configs/cnn_5x5.yaml` | `full_frame` `(130, 170)` | `t → t` (`1` / `0`) | Strict `5×5` RF, channels `[64, 128, 256, 512]`, `replicate` padding, `dropout=0.1` | `246,337` | `lr=1e-3`, `bs=32`, `wd=0.01`, `epochs=100`, `patience=15`, `AMP=bf16` | `outputs/cnn_5x5/` |
+| **GRU** (pixel-wise) | `configs/gru.yaml` | `full_frame` `(130, 170)` (independent pixels) | `[t-9..t] → t` (`10` / `0`) | `hidden=64`, `layers=2`, `dropout=0.2` | `39,809` | `lr=1e-3`, `bs=2` (`44,200` pixel seqs/batch), `wd=0.0`, `epochs=50`, `patience=10`, `AMP=off` | `outputs/gru/` |
+| **ViT** (standalone) | `configs/vit.yaml` | `sliding_window` `32×32` (`stride=16`), padded `(144, 176)` | `t → t` (`1` / `0`) | `patch=8` (`4×4=16`), `dim=32`, `heads=4`, `depth=2`, `mlp=256`, `dropout=0.1`, 3× `PixelShuffle(2)` | `78,081` | `lr=1e-4`, `bs=32`, `wd=0.0`, `epochs=50`, `patience=10`, `AMP=bf16` | `outputs/vit/` |
+
+> Setting `model.prediction_horizon: 1` switches any model from same-day simulation to 1-day-ahead forecasting.
+
+---
+
+## Project Structure
 
 ```text
-SM/
-├── configs/
-│   ├── default.yaml                 # ViT-GRU 默认配置（两级滑窗 + 周期性 DOY 编码）
-│   ├── exp2_doy_reg.yaml            # ViT-GRU Exp2 实验配置
-│   ├── cnn_5x5.yaml                 # 严格 5×5 感受野 CNN 基准模型配置（sl=1，不含 SM）
-│   ├── gru.yaml                     # 独立像元级 GRU 基准模型配置（sl=10, horizon=0，不含 SM）
-│   └── vit.yaml                     # 独立 ViT 空间基准模型配置（sl=1, horizon=0, t→t, patch=8，不含 SM）
-├── data/                            # 遥感栅格数据目录（保持原始数据不变）
-├── scripts/                         # 可直接运行的命令行入口
-│   ├── train.py                     # 模型训练、预处理器保存与训练曲线绘制
-│   ├── evaluate.py                  # 整体评估（缩放 + 物理尺度）与全图逐日 R² 统计/直方图
-│   └── predict.py                   # Train/Val/Test 滑窗拼接 GeoTIFF、单日与指定日期导出
-├── src/gru_vit_sm/                  # 核心模块包
-│   ├── config.py                    # Dataclass 配置、最小覆盖填充计算与校验
-│   ├── data/
-│   │   ├── raster_io.py             # GeoTIFF 读写、经纬度网格、padding/unpadding、滑窗坐标与重叠拼接
-│   │   ├── preprocessing.py         # 纯协变量特征组装（不含 SM）、缺失值处理、时间划分与 Scaler 持久化
-│   │   └── dataset.py               # 滑窗 Dataset/GPU-Loader 与全幅时空 Dataset/Loader
-│   ├── models/
-│   │   ├── factory.py               # 多模型统一工厂 build_model 与权重加载
-│   │   ├── vit_gru.py               # 32×32 子窗口 + 4×4 Patch 的 ViT_GRU_Regressor（Many-to-One）
-│   │   ├── cnn.py                   # 严格 5×5 空间感受野的全卷积 CNN_SM_Regressor（不含 SM）
-│   │   ├── gru.py                   # 独立像元级 GRU_SM_Regressor（抽离自原始 Notebook，不含 SM）
-│   │   └── vit.py                   # 独立 ViT_SM_Regressor（16×16 Patch + PixelShuffle，不含 SM）
-│   ├── training/
-│   │   └── trainer.py               # 掩码 MSE 训练循环、torchmetrics 验证与早停
-│   ├── evaluation/
-│   │   └── evaluator.py             # 整体指标评估与全图逐日空间 R² 评估（滑窗拼接 / 全幅直接推理）
-│   ├── inference/
-│   │   └── predictor.py             # 滑窗拼接 / 全幅直接推理、整段与指定日期 GeoTIFF 导出
-│   ├── visualization/
-│   │   └── plots.py                 # 训练曲线、逐日 R² 直方图与空间分布对比图
-│   └── utils/
-│       ├── seed.py                  # 随机种子固定与设备选择
-│       └── checkpoint.py            # 最佳权重定位与 JSON 读写
-├── tests/
-│   └── test_core_modules.py         # 配置、填充、滑窗裁剪/拼接、Dataset 与四类模型单元测试
+GRU-ViT-RL/
+├── README.md                                  # English documentation (this file)
+├── README_CN.md                               # Chinese documentation
 ├── pyproject.toml
-└── requirements.txt
+├── requirements.txt
+├── configs/
+│   ├── default.yaml                           # ViT-GRU default config (11 ch, doy_sincos, 70/15/15)
+│   ├── exp2_doy_reg.yaml                      # ViT-GRU Exp2 config -> outputs/exp2_doy_reg/
+│   ├── cnn_5x5.yaml                           # Strict 5×5 RF CNN baseline -> outputs/cnn_5x5/
+│   ├── gru.yaml                               # Pixel-wise GRU baseline -> outputs/gru/
+│   ├── vit.yaml                               # Standalone ViT baseline (sliding_window 32×32, patch=8)
+│   └── demo_synthetic.yaml                    # Lightweight synthetic smoke-test config
+├── data/                                      # Local datasets (gitignored; see Data Preparation)
+├── scripts/
+│   ├── train.py                               # Stage-1 training CLI
+│   ├── evaluate.py                            # Stage-1 pooled + daily spatial R² evaluation CLI
+│   ├── predict.py                             # Stage-1 full-split and specific-date GeoTIFF export
+│   ├── generate_synthetic_demo.py             # Generates synthetic EPSG:3857 GeoTIFFs for smoke testing
+│   ├── run_attention_experiment.py            # Full-season Patch10 Attention Rollout analysis (Fig. 3)
+│   ├── run_attention_experiment_3x3.py        # 3×3 aligned layout re-renderer for Fig. 3 (reads cache)
+│   └── stage2_rl/
+│       ├── run_rl_benchmark.py                # Stage-2 nested Bayesian RL benchmark (LOSO/LOYO/Fwd/External)
+│       ├── analyze_error_decomposition.py     # MSE = Bias² + ubRMSE² decomposition & sub-pixel variability
+│       ├── analyze_plateau_extrapolation_aoa.py  # MESS feature-envelope & Meyer-Pebesma DI/AOA diagnostics
+│       └── plot_loso_and_plateau_aoa_2x2.py   # 2×2 combined LOSO & Loess Plateau AOA figure
+├── src/gru_vit_sm/
+│   ├── config.py                              # Dataclass configs, padding calculator & leakage checks
+│   ├── data/
+│   │   ├── __init__.py                        # Lazy PEP 562 torch imports (torch-free preprocessing/IO)
+│   │   ├── raster_io.py                       # GeoTIFF I/O, lon/lat grids, padding & window stitching
+│   │   ├── preprocessing.py                   # Covariate stacking, imputation, split & padding-safe scaler
+│   │   └── dataset.py                         # Sliding-window & full-frame PyTorch Datasets/Loaders
+│   ├── models/
+│   │   ├── factory.py                         # Unified build_model & weight loading
+│   │   ├── vit_gru.py                         # ViT_GRU_Regressor (32×32 window, 4×4 patch)
+│   │   ├── cnn.py                             # Strict 5×5 RF CNN_SM_Regressor
+│   │   ├── gru.py                             # Pixel-wise GRU_SM_Regressor
+│   │   └── vit.py                             # Standalone ViT_SM_Regressor (power-of-2 patch + PixelShuffle)
+│   ├── training/trainer.py                    # Masked MSE loop, AMP, cosine warmup, early stopping
+│   ├── evaluation/evaluator.py                # Pooled & daily spatial R² evaluation
+│   ├── inference/predictor.py                 # Overlapping-window stitching & GeoTIFF export
+│   ├── visualization/plots.py                 # Training curves, R² histograms & spatial comparisons
+│   └── utils/                                 # Reproducibility seed, device & checkpoint helpers
+└── tests/
+    └── test_core_modules.py                   # Unit tests (config, scaler, torch-free imports, models)
 ```
 
-## 环境安装
+---
+
+## Data Preparation
+
+Raw raster and station files are excluded from Git (`.gitignore`). Place datasets under `data/` using the schemas below (or run the synthetic demo generator if you do not have access to the raw rasters).
+
+### Stage-1 Daily 9-km GeoTIFF Inputs (`data/`)
+
+- **CRS & Grid**: `EPSG:3857` (WGS 84 / Pseudo-Mercator), `9000 m × 9000 m`, `130 rows × 170 cols` (`100.82°E–114.48°E`, `33.62°N–41.85°N`)
+- **Period**: `2017-01-01` to `2023-12-31` (`2,556` daily bands, no skipped dates)
+
+| Filename | Role | Bands | Data Type | Typical Source |
+| :--- | :--- | ---: | :--- | :--- |
+| `SMAP_SM_1723_9km.tif` | Target SM (`m³/m³`) | 2,556 | `float32` | SMAP 9-km surface soil moisture |
+| `PET_1723_9km.tif` | Covariate (`mm/d`) | 2,556 | `float32/64` | Potential evapotranspiration |
+| `NDVI_1723_9km.tif` | Covariate (clipped to `[-1, 1]`) | 2,556 | `float32` | MODIS / NOAA NDVI |
+| `CHIRPS_Precip_1723_9km.tif` | Covariate (`mm/d`) | 2,556 | `float32` | CHIRPS daily precipitation |
+| `DEM_Slope_Aspect_9km.tif` | Static covariates (`DEM`, `Slope`, `Aspect`) | 3 | `float32` | DEM & derived terrain attributes |
+| `Landcover_2019_9km.tif` | Static covariate | 1 | `uint8` | CGLS-LC100 (2019 discrete classification) |
+| `lon.tif`, `lat.tif` | Optional static lon/lat grids | 1 each | `float32` | WGS84 pixel centers (auto-computed if omitted) |
+
+- **Optional Patch10 cross-validation file**: `data/sm280patch10.tif` (`32 × 32`, slice `[32:64, 96:128]`). When absent, `scripts/run_attention_experiment.py` automatically derives Patch10 bounds directly from `SMAP_SM_1723_9km.tif`.
+
+### Stage-2 Residual Learning Inputs (`data/stage2_rl/` or custom CLI paths)
+
+- `--local-data` (default `data/stage2_rl/local_station_pairs.xlsx`): local 7-station monthly paired table containing columns `日期`, `站点`, `土地覆盖类型`, `经度`, `纬度`, `stationSM`, `SMAP`, `CNN`, `GRU`, `VIT`, `GRU-VIT`, `ndvi`, `pet`, `precip`.
+- `--external-data` (default `data/stage2_rl/matched_10cm_all_models.csv`): external 10-cm cross-network table (`MAQU` & `SONTE-China`) containing `network`, `station`, `pixel_id`, `year_month`, `date_time`, `soil_moisture`, `SMAP`, `CNN`, `GRU`, `ViT`, `GRU-ViT`, `ndvi`, `pet`, `precip`.
+- `--monthly-dir` (default `data/stage2_rl/monthly/`): 84-band monthly stacks (`2017-01` to `2023-12`) named `GRU_VIT_monthly_mean.tif`, `NDVI_1723_monthly.tif`, `PET_1723_monthly.tif`, `CHIRPS_Precip_1723_monthly.tif`.
+- `--mask-tif` (default `data/stage2_rl/loess_plateau_mask_monthly.tif`): clipped Loess Plateau GeoTIFF mask defining valid 9-km grid cells.
+
+---
+
+## Installation
 
 ```bash
 pip install -r requirements.txt
-# 可选：可编辑模式安装（scripts/ 也已支持无需安装直接运行）
+# Optional editable install (scripts also run directly without installation)
 pip install -e .
 ```
 
-## 快速开始
+> `gru_vit_sm.data.raster_io` and `gru_vit_sm.data.preprocessing` use lazy dataset imports and can be imported even without PyTorch installed.
 
-### 1. 模型训练
+---
+
+## Quickstart
+
+### 0. Synthetic Smoke Test (No Raw Rasters Required)
 
 ```bash
-# 训练 GRU-ViT 模型
-python scripts/train.py --config configs/default.yaml
-# 如需调整滑窗步长（例如设为 32 无重叠滑窗）
-python scripts/train.py --config configs/default.yaml --stride 32
-
-# 训练严格 5×5 感受野 CNN 基准模型（sequence_length=1，纯协变量不含 SM，输出至 outputs/cnn_5x5/）
-python scripts/train.py --config configs/cnn_5x5.yaml
-
-# 训练独立像元级 GRU 基准模型（sequence_length=10，hidden_dim=64，纯协变量不含 SM，输出至 outputs/gru/）
-python scripts/train.py --config configs/gru.yaml
-
-# 训练独立 ViT 空间基准模型（t→t，patch_size=8，embed_dim=32，mlp_dim=256，纯协变量不含 SM，输出至 outputs/vit/）
-python scripts/train.py --config configs/vit.yaml
+python scripts/generate_synthetic_demo.py
+python scripts/train.py --config configs/demo_synthetic.yaml
+python scripts/evaluate.py --config configs/demo_synthetic.yaml --splits val test --daily-r2
+python scripts/predict.py --config configs/demo_synthetic.yaml --splits val test
 ```
 
-训练完成后会自动产出至对应配置 `output.*` 目录（默认 `outputs/`，各基准模型分别独立存放在 `outputs/cnn_5x5/`、`outputs/gru/`、`outputs/vit/`）：
-- `checkpoints/best_model.pth`：验证集最优权重
-- `checkpoints/preprocessor.pkl`：训练集拟合的缺失值均值与输入/目标归一化器
-- `checkpoints/resolved_config.json`：本次实验完整配置快照
-- `evaluation/training_history.json` 与 `figures/training_history.png`
-
-### 2. 模型评估（整体指标 + 逐日空间 R²）
+### 1. Stage-1 Training, Evaluation & Prediction
 
 ```bash
-python scripts/evaluate.py --config configs/default.yaml --splits val test --daily-r2
+# Train models
+python scripts/train.py --config configs/default.yaml       # or configs/exp2_doy_reg.yaml
+python scripts/train.py --config configs/cnn_5x5.yaml
+python scripts/train.py --config configs/gru.yaml
+python scripts/train.py --config configs/vit.yaml
+
+# Evaluate pooled metrics & daily spatial R²
+python scripts/evaluate.py --config configs/exp2_doy_reg.yaml --splits val test --daily-r2
+python scripts/evaluate.py --config configs/cnn_5x5.yaml --splits val test --daily-r2
 python scripts/evaluate.py --config configs/gru.yaml --splits val test --daily-r2
 python scripts/evaluate.py --config configs/vit.yaml --splits val test --daily-r2
-```
 
-### 3. 预测与 GeoTIFF 导出
-
-```bash
-python scripts/predict.py --config configs/default.yaml --splits train val test --sample-val-day 50
+# Export GeoTIFF predictions
+python scripts/predict.py --config configs/exp2_doy_reg.yaml --splits train val test --sample-val-day 50
+python scripts/predict.py --config configs/cnn_5x5.yaml --splits val test --skip-specific-dates
 python scripts/predict.py --config configs/gru.yaml --splits val test
 python scripts/predict.py --config configs/vit.yaml --splits val test
-python scripts/predict.py --dates 2023-05-15 2023-07-15 2023-09-15 2023-11-15
 ```
 
-### 4. 全季节 ViT 注意力与 CNN vs. GRU-ViT 对比实验（Fig. 5 / Fig. S5）
+### 2. Full-Season Patch10 Attention Rollout Analysis (**Fig. 3**)
 
-#### 4.1 原始脚本：`scripts/run_attention_experiment.py`
-
-基于 Patch10（32×32，9 km）对预留的最后 15% 时段（2022-12-14 至 2023-12-31，共 383 天，DJF 108 d / MAM 92 d / JJA 92 d / SON 91 d）做全季节聚合，不挑选单日，同时与严格 5×5 感受野的 CNN 基准对比。脚本会提取 12 层注意力 Rollout，计算季节精度，并缓存绘图数据（`_plot_cache.npz`）。
+**Prerequisites**: `scripts/run_attention_experiment.py` requires the trained checkpoint and prediction GeoTIFFs generated in Step 1 (`outputs/exp2_doy_reg/checkpoints/{resolved_config.json, preprocessor.pkl, best_model.pth}`, `outputs/exp2_doy_reg/predictions/Prediction_{Validation,Test}_SM.tif`, and `outputs/cnn_5x5/predictions/Prediction_{Validation,Test}_SM.tif`). Paths are configurable via `--exp-dir`, `--cnn-dir`, and optional `--patch10-tif`.
 
 ```bash
-python scripts/run_attention_experiment.py              # 完整计算（需模型与数据）
-python scripts/run_attention_experiment.py --use-cache  # 仅用缓存快速重绘
+# Full computation (writes outputs/attention_experiment/Fig3_attention_seasonal.{png,pdf},
+# attention_diagnostic_panels.{png,pdf}, ATTENTION_QUANTITATIVE_TABLES.md, CSVs, JSON, and _plot_cache.npz)
+python scripts/run_attention_experiment.py
+
+# Fast re-render from cached arrays
+python scripts/run_attention_experiment.py --use-cache
+
+# 3×3 aligned layout variant (reads cache only; writes to outputs/attention_experiment_3x3/)
+python scripts/run_attention_experiment_3x3.py
 ```
 
-输出目录：`outputs/attention_experiment/`
+### 3. Stage-2 Residual Learning, Error Decomposition & AOA/DI Diagnostics
 
-| 图名 | 布局 | 子图内容 |
-| :--- | :--- | :--- |
-| `Fig5_attention_seasonal.png/.pdf` | 上排 1×4 + 下排 1×3 | (a) DJF Attention (108 d)；(b) JJA Attention (92 d)；(c) DJF Precipitation (108 d)；(d) JJA Precipitation (92 d)；(e) All-Year ΔMAE (383 d)；(f) Attention vs. Distance (383 d)；(g) Patch10 R & RMSE（双纵轴合并，383 d） |
-| `FigS5_attention_supplementary.png/.pdf` | 上排 1×4 + 下排 1×2 | (a) MAM Attention (92 d)；(b) SON Attention (91 d)；(c) DJF ΔMAE (108 d)；(d) JJA ΔMAE (92 d)；(e) Layer-Wise Attention Distance (383 d)；(f) Daily Beyond-RF (≥72 km) Share（箱线图，383 d） |
-
-同时输出以下表格文件：`SUPPLEMENTARY_TABLES.md`、`seasonal_metrics_last15.csv`、`seasonal_metrics_strict_test.csv`、`attention_distance_stats.csv`、`attention_distance_profile_by_bin.csv`、`per_layer_attention_distance.csv`、`attention_experiment_summary.json`。
-
-#### 4.2 3×3 布局版本：`scripts/run_attention_experiment_3x3.py`
-
-与原脚本使用同一套数据。它只读取 4.1 生成的缓存，重新排版绘图，不覆盖原图和原文件。三行的列位置和宽度严格对齐，所有色标都放在对应地图下方；原来的 R/RMSE 双纵轴图拆成两张独立图。
+All Stage-2 scripts accept explicit CLI path flags (use `--help` to view all options):
 
 ```bash
-python scripts/run_attention_experiment_3x3.py   # 需先运行过 4.1（生成 _plot_cache.npz 与 summary json）
+# Nested Bayesian CV (7-fold LOSO, 3-fold LOYO, 2021-2022 -> 2023 forward, external 10-cm transfer)
+python scripts/stage2_rl/run_rl_benchmark.py --output-dir outputs/stage2_rl/benchmark
+
+# MSE = Bias² + ubRMSE² error decomposition & SONTE-China sub-pixel variability
+python scripts/stage2_rl/analyze_error_decomposition.py \
+  --rl-dir outputs/stage2_rl/benchmark \
+  --output-dir outputs/stage2_rl/representativeness
+
+# Loess Plateau MESS extrapolation & weighted DI/AOA spatial diagnostics
+python scripts/stage2_rl/analyze_plateau_extrapolation_aoa.py \
+  --rl-dir outputs/stage2_rl/benchmark \
+  --output-dir outputs/stage2_rl/representativeness
+
+# Render publication 2×2 combined figure (Fig_loso_and_plateau_aoa_2x2.{png,svg,pdf})
+python scripts/stage2_rl/plot_loso_and_plateau_aoa_2x2.py \
+  --rep-dir outputs/stage2_rl/representativeness
 ```
 
-输出目录：`outputs/attention_experiment_3x3/`
+---
 
-| 图名 | 布局 | 子图内容 |
-| :--- | :--- | :--- |
-| `Fig5_attention_seasonal_3x3.png/.pdf` | 3×3 | 第 1 行（冬季）：(a) DJF Precipitation (108 d)，(b) DJF Attention (108 d)，(c) DJF ΔMAE (108 d)；第 2 行（夏季）：(d) JJA Precipitation (92 d)，(e) JJA Attention (92 d)，(f) JJA ΔMAE (92 d)；第 3 行（全年）：(g) Attention Distance Profile (383 d)，(h) Patch10 Daily R (383 d)，(i) Patch10 Daily RMSE (383 d) |
-| `FigS5_attention_supplementary_2x3.png/.pdf` | 2×3 | 第 1 行：(a) MAM Attention (92 d)，(b) SON Attention (91 d)，(c) All-Year ΔMAE (383 d)；第 2 行：(d) MAM ΔMAE (92 d)，(e) SON ΔMAE (91 d)，(f) Layer-Wise Distance (383 d) |
+## Unit Tests
 
-> 注：3×3 版本中季节和全年 ΔMAE 的色标统一为 ±0.025 m³/m³；原版 Fig. 5 中全年 ΔMAE 的色标为 ±0.02。
+```bash
+python -m unittest -v tests/test_core_modules.py
+```

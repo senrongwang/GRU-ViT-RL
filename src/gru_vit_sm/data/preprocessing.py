@@ -219,8 +219,16 @@ def load_and_stack_features(cfg: ProjectConfig) -> StackedRasterData:
 
 class DataPreprocessor:
     """
-    管理输入与目标变量的缺失值填充、空间填充与标准化/归一化，并支持持久化保存。
-    仅在训练集上拟合通道填充均值与 Scaler，避免验证/测试数据泄漏。
+    管理输入与目标变量的缺失值填充、标准化/归一化与空间填充，并支持持久化保存。
+
+    职责说明：
+    - 缺失值填充：对协变量栅格中残余的 NaN/Inf 使用训练集各通道全局均值填充
+      （若上游在生成 GeoTIFF 前已执行离线时序插补，如前 10 天均值填充，本步骤仅处理
+      残余缺失值，且严格不引入验证/测试集泄漏）；目标变量 SM 的 NaN 永不填充，仅在
+      损失与评估时通过掩码忽略。
+    - 空间填充与标准化顺序：仅在原始未填充像元 (orig_img_h, orig_img_w) 上拟合及应用
+      各通道 StandardScaler；标准化完成后再补零填充至 (padded_h, padded_w)，避免边缘
+      填充区 0 混入均值/方差统计或被映射为异常负 z-score。
     """
 
     def __init__(
@@ -283,9 +291,8 @@ class DataPreprocessor:
             else:
                 print(f"  输入通道 {c} ({self.feature_names[c]}): 未检测到 NaN/Inf。")
 
-        X_padded = pad_data(X_filled, self.padded_h, self.padded_w, pad_value=np.nan)
         for c in range(self.num_channels):
-            flat = X_padded[:, c, :, :].reshape(-1, 1)
+            flat = X_filled[:, c, :, :].reshape(-1, 1)
             flat = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
             if flat.size > 0:
                 self.input_scalers[c].fit(flat)
@@ -315,8 +322,8 @@ class DataPreprocessor:
         """
         对输入特征 (T, C, H, W) 执行：
         1) 原始 NaN/Inf 填充（默认使用训练集通道均值，可选局部通道均值）；
-        2) 空间填充至 (padded_h, padded_w)；
-        3) 填充区域 NaN 转 0 后应用各通道 StandardScaler。
+        2) 在未填充的原始像元上应用各通道 StandardScaler；
+        3) 标准化后再空间填充至 (padded_h, padded_w)，填充值固定为 0.0（标准化中性均值）。
         """
         if not self.is_fitted:
             raise RuntimeError("DataPreprocessor 尚未拟合，请先调用 fit() 或 load()。")
@@ -336,19 +343,20 @@ class DataPreprocessor:
                     fill_val = self.channel_fill_values[c]
                 channel_data[invalid_mask] = fill_val
 
-        X_padded = pad_data(X_filled, self.padded_h, self.padded_w, pad_value=np.nan)
-        X_scaled = np.zeros_like(X_padded, dtype=np.float32)
-
+        X_scaled_orig = np.empty_like(X_filled, dtype=np.float32)
         for c in range(self.num_channels):
-            orig_shape = X_padded[:, c, :, :].shape
-            flat = X_padded[:, c, :, :].reshape(-1, 1)
+            orig_shape = X_filled[:, c, :, :].shape
+            flat = X_filled[:, c, :, :].reshape(-1, 1)
             flat = np.nan_to_num(flat, nan=0.0, posinf=0.0, neginf=0.0)
             scaler = self.input_scalers[c]
             if flat.size > 0 and hasattr(scaler, "mean_"):
-                X_scaled[:, c, :, :] = scaler.transform(flat).reshape(orig_shape)
+                X_scaled_orig[:, c, :, :] = scaler.transform(flat).reshape(orig_shape)
             else:
-                X_scaled[:, c, :, :] = flat.reshape(orig_shape)
+                X_scaled_orig[:, c, :, :] = flat.reshape(orig_shape)
 
+        X_scaled = pad_data(
+            X_scaled_orig, self.padded_h, self.padded_w, pad_value=0.0
+        ).astype(np.float32, copy=False)
         return X_scaled
 
     def _target_scaler_is_fitted(self) -> bool:

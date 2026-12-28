@@ -1,14 +1,14 @@
-"""3 x 3 layout variant of Fig. 5 (and compact 2 x 3 Fig. S5) for the full-season attention experiment.
+"""3 x 3 layout variant of Fig. 3 (and compact 2 x 3 diagnostic panels) for the full-season attention experiment.
 
 Derived from `scripts/run_attention_experiment.py` (the original script, figures and files are NOT modified).
 All heavy computation / helpers are reused from the original module; this script only re-renders figures
 from the cached 383-day arrays and writes them to a NEW output directory.
 
-Fig5_attention_seasonal_3x3 (rows & columns strictly aligned, every colorbar placed BELOW its map):
+Fig3_attention_seasonal_3x3 (rows & columns strictly aligned, every colorbar placed BELOW its map):
     Row 1 (DJF):  (a) DJF Precipitation | (b) DJF Attention | (c) DJF dMAE
     Row 2 (JJA):  (d) JJA Precipitation | (e) JJA Attention | (f) JJA dMAE
     Row 3 (383d): (g) Attention vs. Distance | (h) Patch10 Daily R | (i) Patch10 Daily RMSE
-FigS5_attention_supplementary_2x3:
+attention_diagnostic_panels_2x3:
     Row 1: (a) MAM Attention | (b) SON Attention | (c) All-Year dMAE
     Row 2: (d) MAM dMAE      | (e) SON dMAE      | (f) Layer-Wise Attention Distance
 
@@ -195,7 +195,7 @@ CB_DROP = 0.62   # distance from map bottom to colorbar bottom (room for lon tic
 ROW_GAP = 1.08   # distance from colorbar bottom to next row's axes top (cb ticks + label + title)
 
 
-def render_fig5_3x3(precip_15, p2p_rollout_15, cnn_p10_15, vit_p10_15, smap_p10_15, seasons_15,
+def render_fig3_3x3(precip_15, p2p_rollout_15, cnn_p10_15, vit_p10_15, smap_p10_15, seasons_15,
                     bounds_wgs84, seasonal_rows_15, dist_bins_info, save_stem: Path) -> None:
     base.configure_grsl_style()
     extent = [bounds_wgs84["lon_min"], bounds_wgs84["lon_max"], bounds_wgs84["lat_min"], bounds_wgs84["lat_max"]]
@@ -244,10 +244,10 @@ def render_fig5_3x3(precip_15, p2p_rollout_15, cnn_p10_15, vit_p10_15, smap_p10_
     draw_seasonal_bars(ax_i, seasonal_rows_15, "RMSE", "Daily RMSE (m³/m³)",
                        f"(i) Patch10 Daily RMSE ({n_all} d)", legend=True)
 
-    save_fig(fig, save_stem, "Fig. 5 (3x3)")
+    save_fig(fig, save_stem, "Fig. 3 (3x3)")
 
 
-def render_figs5_2x3(p2p_rollout_15, layer_dist_km, cnn_p10_15, vit_p10_15, smap_p10_15, seasons_15,
+def render_diagnostics_2x3(p2p_rollout_15, layer_dist_km, cnn_p10_15, vit_p10_15, smap_p10_15, seasons_15,
                      bounds_wgs84, save_stem: Path) -> None:
     base.configure_grsl_style()
     extent = [bounds_wgs84["lon_min"], bounds_wgs84["lon_max"], bounds_wgs84["lat_min"], bounds_wgs84["lat_max"]]
@@ -324,11 +324,11 @@ def render_figs5_2x3(p2p_rollout_15, layer_dist_km, cnn_p10_15, vit_p10_15, smap
                       handletextpad=0.35, borderpad=0.25)
     leg.get_frame().set_linewidth(0.9)
 
-    save_fig(fig, save_stem, "Fig. S5 (2x3)")
+    save_fig(fig, save_stem, "Diagnostic panels (2x3)")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Render 3x3 Fig. 5 and 2x3 Fig. S5 from cached attention results.")
+    parser = argparse.ArgumentParser(description="Render 3x3 Fig. 3 and 2x3 diagnostic panels from cached attention results.")
     parser.add_argument("--cache-dir", type=str, default="outputs/attention_experiment",
                         help="Directory holding _plot_cache.npz & attention_experiment_summary.json (read-only).")
     parser.add_argument("--output-dir", type=str, default="outputs/attention_experiment_3x3")
@@ -347,17 +347,17 @@ def main() -> None:
     meta = json.loads(summary_json.read_text(encoding="utf-8"))
     bounds = meta["patch10_cross_validation"]["outer_bounds_wgs84"]
 
-    render_fig5_3x3(
+    render_fig3_3x3(
         precip_15=c["precip_15"], p2p_rollout_15=c["p2p_15"], cnn_p10_15=c["cnn_p10_15"],
         vit_p10_15=c["vit_p10_15"], smap_p10_15=c["smap_p10_15"], seasons_15=c["seasons_15"],
         bounds_wgs84=bounds, seasonal_rows_15=meta["seasonal_metrics_last15"],
         dist_bins_info=meta["attention_distance_profile_by_bin"],
-        save_stem=out_dir / "Fig5_attention_seasonal_3x3",
+        save_stem=out_dir / "Fig3_attention_seasonal_3x3",
     )
-    render_figs5_2x3(
+    render_diagnostics_2x3(
         p2p_rollout_15=c["p2p_15"], layer_dist_km=c["layer_dist_9km"], cnn_p10_15=c["cnn_p10_15"],
         vit_p10_15=c["vit_p10_15"], smap_p10_15=c["smap_p10_15"], seasons_15=c["seasons_15"],
-        bounds_wgs84=bounds, save_stem=out_dir / "FigS5_attention_supplementary_2x3",
+        bounds_wgs84=bounds, save_stem=out_dir / "attention_diagnostic_panels_2x3",
     )
 
 

@@ -1,6 +1,6 @@
 # 5×5 感受野 CNN 土壤湿度模拟基准实验配置（纯协变量不含 SM，sequence_length=1，低显存友好）
 # 架构要点：
-#   - 继承 Benchmark_models/cnn_model.py 四阶段通道容量 (64 -> 128 -> 256 -> 512 -> 1) 与 Conv+BN+ReLU 范式
+#   - 四阶段通道容量 (64 -> 128 -> 256 -> 512 -> 1) 与 Conv+BN+ReLU 范式
 #   - 移除 MaxPool2d 与全局池化，改为前 2 层 3×3 卷积 + 后续 1×1 卷积，严格保证每个输出像元感受野为 5×5
 #   - 全幅 (130×170) 直接前向输出，无切片拼缝伪影，与逐像元 5×5 邻域回归数学等价
 #   - 输入特征严格不含目标 SM：
@@ -40,7 +40,7 @@ model:
 train:
   batch_size: 32          # 全幅单日输入 (32×11×130×170)，显存占用约 3-4 GB，适配并行训练场景
   epochs: 100
-  learning_rate: 0.001    # 对齐原 Benchmark_models/cnn_train.py 初始学习率
+  learning_rate: 0.001    # 初始学习率
   min_lr: 0.000001
   warmup_epochs: 3
   scheduler: "cosine"

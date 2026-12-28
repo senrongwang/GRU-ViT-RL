@@ -1,4 +1,4 @@
-"""单独的 Vision Transformer (ViT) 空间土壤湿度回归模型（抽离自原始 Notebook ViT，不含目标 SM 作为输入）。"""
+"""独立 Vision Transformer (ViT) 空间土壤湿度回归模型（不含目标 SM 作为输入）。"""
 
 from __future__ import annotations
 
@@ -13,13 +13,15 @@ class ViT_SM_Regressor(nn.Module):
     """
     独立 Vision Transformer (ViT) 空间土壤湿度回归模型：
 
-    - 结构严格对应原始 Notebook 中的 `ViT` 类：
+    - 核心结构：
       1) `patch_embed`: `Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)`；
       2) `pos_embed`: 可学习位置编码 `(1, num_patches, embed_dim)`；
       3) `transformer_encoder`: `nn.TransformerEncoder`（默认 `mlp_dim=2048`, `dropout=0.1`, `activation='relu'`）；
       4) `decoder_head`: `log2(patch_size)` 级 `(Conv2d(embed_dim, embed_dim * 4, 1) + PixelShuffle(2))`
-         上采样回原分辨率（`patch_size=16` 时恰好为 4 级），末端接 `Conv2d(embed_dim, output_channels, 3, padding=1)`。
-    - 默认 `img_size=(144, 176), patch_size=16`（原始 `(130, 170)` 按 16 对齐填充，共 `9×11=99` 个 patch）。
+         上采样回原分辨率，末端接 `Conv2d(embed_dim, output_channels, 3, padding=1)`。
+    - 支持任意正的 2 的幂 `patch_size`（如 `configs/vit.yaml` 采用 `sliding_window` `32×32` 子窗口
+      与 `patch_size=8`，共 `4×4=16` patches 及 3 级 `PixelShuffle(2)`；也兼容全幅模式如
+      `img_size=(144, 176), patch_size=16` 共 `9×11=99` patches 及 4 级上采样）。
     - 支持 5D `(B, S, C, H, W)`（展平时间与通道为 `S*C`）或 4D `(B, S*C, H, W)` 输入，
       输出形状统一为 `(B, output_channels, H, W)`。
     """
@@ -91,7 +93,7 @@ class ViT_SM_Regressor(nn.Module):
         # 2. Positional Embedding
         self.pos_embed = nn.Parameter(torch.randn(1, self.num_patches, embed_dim))
 
-        # 3. Transformer Encoder（与原始 Notebook nn.TransformerEncoderLayer 默认参数一致）
+        # 3. Transformer Encoder
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=embed_dim,
             nhead=num_heads,

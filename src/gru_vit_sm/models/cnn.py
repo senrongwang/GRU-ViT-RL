@@ -37,7 +37,7 @@ class CNN_SM_Regressor(nn.Module):
     """
     严格固定空间感受野（默认 5×5）的全卷积土壤湿度回归网络：
 
-    - 通道容量继承自 Benchmark_models/cnn_model.py 的四阶段设计（默认 64 -> 128 -> 256 -> 512 -> 1）
+    - 四阶段通道设计（默认 64 -> 128 -> 256 -> 512 -> 1）与 Conv2d + BatchNorm2d + ReLU 范式；
       与 Conv2d + BatchNorm2d + ReLU 范式；
     - 移除了原代码破坏空间分辨率的 MaxPool2d(2, 2) 与全局平均池化 AdaptiveAvgPool2d(1, 1)，
       改为保持原始空间分辨率的逐像元回归输出；

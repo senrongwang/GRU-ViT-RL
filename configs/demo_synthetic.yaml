@@ -1,0 +1,74 @@
+# Lightweight synthetic demo configuration for raw-data-free smoke testing.
+# Generate input GeoTIFFs first with:
+#   python scripts/generate_synthetic_demo.py
+
+data:
+  data_dir: "data/synthetic_demo"
+  pet_file: "PET_1723_9km.tif"
+  ndvi_file: "NDVI_1723_9km.tif"
+  precip_file: "CHIRPS_Precip_1723_9km.tif"
+  sm_file: "SMAP_SM_1723_9km.tif"
+  landcover_file: "Landcover_2019_9km.tif"
+  dsa_file: "DEM_Slope_Aspect_9km.tif"
+  lon_file: "lon.tif"
+  lat_file: "lat.tif"
+  orig_img_h: 40
+  orig_img_w: 48
+  num_timesteps: 36
+  start_date: "2017-01-01"
+  time_encoding_mode: "doy_sincos"
+  clip_ndvi: true
+  train_ratio: 0.7
+  val_ratio: 0.15
+  target_scaler_type: "minmax"
+
+model:
+  arch: "vit_gru"
+  spatial_mode: "sliding_window"
+  crop_size: 32
+  stride: 16
+  patch_size: 4
+  vit_dim: 64
+  vit_depth: 2
+  vit_heads: 4
+  vit_mlp_dim: 128
+  sequence_length: 5
+  prediction_horizon: 0
+  gru_hidden_dim: 32
+  gru_num_layers: 2
+  output_channels: 1
+  dropout_rate: 0.1
+
+train:
+  batch_size: 8
+  epochs: 2
+  learning_rate: 0.0003
+  min_lr: 0.00001
+  warmup_epochs: 1
+  scheduler: "cosine"
+  weight_decay: 0.01
+  grad_clip_norm: 1.0
+  use_amp: false
+  amp_dtype: "bfloat16"
+  preload_to_gpu: false
+  early_stopping_patience: 5
+  min_delta: 0.000005
+  num_workers: 0
+  pin_memory: false
+  seed: 42
+  device: "auto"
+  save_epoch_checkpoints: false
+
+output:
+  output_dir: "outputs/demo_synthetic"
+  checkpoint_dir: "outputs/demo_synthetic/checkpoints"
+  evaluation_dir: "outputs/demo_synthetic/evaluation"
+  prediction_dir: "outputs/demo_synthetic/predictions"
+  figure_dir: "outputs/demo_synthetic/figures"
+
+predict:
+  specific_dates:
+    - "2017-02-01"
+  vmin: 0.0
+  vmax: 0.5
+  nodata_value: -9999.0

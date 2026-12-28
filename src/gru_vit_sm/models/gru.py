@@ -1,4 +1,4 @@
-"""单独的像元级 GRU 时序土壤湿度回归模型（抽离自原始 Notebook GRUModel，不含目标 SM 作为输入）。"""
+"""独立像元级 GRU 时序土壤湿度回归模型（不含目标 SM 作为输入）。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ class GRU_SM_Regressor(nn.Module):
     """
     独立像元级 GRU 土壤湿度回归模型：
 
-    - 结构严格对应原始 Notebook 中的 `GRUModel`：`nn.GRU` + `nn.Linear(hidden_dim, output_channels)`；
+    - 核心结构：`nn.GRU` + `nn.Linear(hidden_dim, output_channels)`；
     - 支持两种输入形状：
       1) 5D 全幅/滑窗时空张量 `(B, S, C, H, W)`：逐像元展开为 `(B*H*W, S, C)` 独立经过 GRU，
          取末步隐状态经线性层映射后还原为 `(B, output_channels, H, W)`，
-         与原始逐像元 `PixelWiseSequenceDataset` 训练在数学上完全等价；
+         与逐像元序列回归训练在数学上完全等价；
          结合项目 `Trainer` 的掩码 MSE 损失，自动忽略海洋/无效像元与填充区域；
       2) 3D 像元序列张量 `(N, S, C)`：直接输出 `(N, output_channels)`（兼容逐像元调用）。
     """
